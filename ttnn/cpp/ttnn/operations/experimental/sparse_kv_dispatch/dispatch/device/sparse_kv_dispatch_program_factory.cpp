@@ -143,11 +143,11 @@ struct DispatchBuffer {
 
 void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     tt::tt_metal::KernelDescriptor::RTArgList c;
-    c.push_back(t.input_tensor.buffer());
-    c.push_back(t.output_tensor.buffer());
-    c.push_back(t.inbox.buffer());
+    c.push_back(t.input_tensor.mesh_tensor());
+    c.push_back(t.output_tensor.mesh_tensor());
+    c.push_back(t.inbox.mesh_tensor());
     if (t.batch_index_tensor.has_value()) {
-        c.push_back(t.batch_index_tensor->buffer());
+        c.push_back(t.batch_index_tensor->mesh_tensor());
     } else {
         c.push_back(0u);
     }
@@ -158,10 +158,10 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
     c.push_back(static_cast<uint32_t>(p.arrived_semaphore->address()));  // smuggled-rta-ok: semaphore
     c.push_back(static_cast<uint32_t>(p.barrier_semaphore->address()));  // smuggled-rta-ok: semaphore
     c.push_back(static_cast<uint32_t>(p.inbox_semaphore->address()));    // smuggled-rta-ok: semaphore
-    c.push_back(t.table.buffer());
-    c.push_back(t.rank_table.buffer());  // 12
+    c.push_back(t.table.mesh_tensor());
+    c.push_back(t.rank_table.mesh_tensor());  // 12
     if (t.replay_buffer.has_value()) {   // 13: the routing record (replay)
-        c.push_back(t.replay_buffer->buffer());
+        c.push_back(t.replay_buffer->mesh_tensor());
     } else {
         c.push_back(0u);
     }
