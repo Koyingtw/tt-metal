@@ -761,7 +761,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     }
 
     auto acc = [](std::vector<uint32_t>& ct, const Tensor& x) {
-        tt::tt_metal::TensorAccessorArgs(x.buffer()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(x.mesh_tensor()).append_to(ct);
     };
     std::vector<uint32_t> tx_ct;
     acc(tx_ct, t.table);

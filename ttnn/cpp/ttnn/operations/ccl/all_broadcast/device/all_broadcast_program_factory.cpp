@@ -188,8 +188,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     writer_compile_args.insert(writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
     const auto& output_tensor = output_tensors[ring_index];
     // The kernels address interleaved and sharded tensors through TensorAccessor.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
 
     // Build kernel descriptors.  Push them onto desc.kernels NOW (before the
     // per-link runtime-args loop) so we can refer to them by stable index for
