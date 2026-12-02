@@ -43,17 +43,41 @@ class HfTensor:
 
     name: str  # as HF names it, e.g. "model.layers.0.self_attn.q_proj.weight"
     shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
+    # The parameter holds the tensor transposed: GPT-2's Conv1D stores [in, out] where a linear layer holds [out, in].
+    transposed: bool = False
 
     def __post_init__(self) -> None:
         if len(self.shape) not in (1, 2):
             raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {self.shape}")
         if any(dim <= 0 for dim in self.shape):
             raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {self.shape}")
+        if self.transposed and len(self.shape) != 2:
+            raise ValueError(f"{self.name}: only a 2-D tensor can be held transposed")
+
+    @property
+    def block_shape(self) -> tuple[int, ...]:
+        """The shape of the block as the parameter holds it."""
+        return (self.shape[1], self.shape[0]) if self.transposed else self.shape
 
     @property
     def rows(self) -> int:
         """The rows it fills in the parameter: a 1-D tensor is part of one row."""
-        return self.shape[0] if len(self.shape) == 2 else 1
+        if len(self.shape) != 2:
+            return 1
+        return self.shape[1] if self.transposed else self.shape[0]
+
+    @property
+    def cols(self) -> int:
+        """The columns it fills in the parameter for a 2-D tensor."""
+        return self.shape[0] if self.transposed else self.shape[1]
+
+    def to_block(self, value: np.ndarray) -> np.ndarray:
+        """The tensor's HF *value* as the parameter holds it."""
+        return value.T if self.transposed else value
+
+    def from_block(self, block: np.ndarray) -> np.ndarray:
+        """The parameter's *block* as HF holds the tensor."""
+        return (block.T if self.transposed else block).reshape(self.shape)
 
 
 @dataclass(frozen=True)
@@ -74,7 +98,7 @@ class HfTensors:
             raise ValueError(f"{[t.name for t in self.tensors]}: a transform needs its inverse, to export it back")
         if len({len(t.shape) for t in self.tensors}) > 1:
             raise ValueError(f"{[t.name for t in self.tensors]}: a parameter holds 1-D or 2-D tensors, not both")
-        if not self.is_row_vector and len({t.shape[1] for t in self.tensors}) > 1:
+        if not self.is_row_vector and len({t.cols for t in self.tensors}) > 1:
             raise ValueError(
                 f"{[t.name for t in self.tensors]}: 2-D tensors stacked by rows must share one column count"
             )
@@ -89,7 +113,7 @@ class HfTensors:
         """The 2-D canonical shape ``(rows, cols)`` this parameter must hold."""
         if self.is_row_vector:
             return 1, sum(tensor.shape[0] for tensor in self.tensors)
-        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].shape[1]
+        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].cols
 
 
 def _check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:
@@ -122,7 +146,7 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
         blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
     else:
         rows = [tensor.rows for tensor in held.tensors]
-        cols = held.tensors[0].shape[1]
+        cols = held.tensors[0].cols
         if array.ndim != 2 or array.shape[0] != sum(rows):
             raise RuntimeError(f"{names}: need a 2-D array of {sum(rows)} rows, got {array.shape}")
         if array.shape[1] != cols:
@@ -134,10 +158,172 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
         raise RuntimeError(f"{names}: inverse returned {len(blocks)} blocks, expected {len(held.tensors)}")
     result: dict[str, np.ndarray] = {}
     for tensor, block in zip(held.tensors, blocks, strict=True):
-        if block.shape != tensor.shape:
-            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.shape}")
-        result[tensor.name] = block.copy()
+        if block.shape != tensor.block_shape:
+            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
+        result[tensor.name] = tensor.from_block(block).copy()
     return result
+
+
+def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np.ndarray:
+    """One parameter's canonical ``[rows, cols]`` array from the HF tensors it holds: the inverse of
+    ``split_hf_tensors``. *values* maps each tensor's name to its value, which must have the tensor's shape."""
+    blocks = []
+    for tensor in held.tensors:
+        value = np.asarray(values[tensor.name])
+        if tuple(value.shape) != tuple(tensor.shape):
+            raise RuntimeError(f"{tensor.name}: has shape {list(value.shape)}; the model implies {list(tensor.shape)}")
+        blocks.append(tensor.to_block(value))
+    if held.transform is not None:
+        blocks = held.transform(*blocks)
+    if held.is_row_vector:
+        return np.concatenate([block.reshape(-1) for block in blocks]).reshape(1, -1)
+    return np.concatenate(blocks, axis=0)
+
+
+# Float dtypes a checkpoint may store weights in; anything else (FP8, int8, packed 4-bit) is a quantized checkpoint.
+_FLOAT_DTYPES = ("F32", "BF16", "F16")
+
+
+class HfCheckpoint:
+    """The tensors in a directory of ``.safetensors`` files, by name. Each tensor is read only when asked for.
+
+    *canonical_name* maps a file's tensor name to the name a layout uses (GPT-2's ``transformer.`` prefix, which
+    ``save_pretrained`` adds and the hub files lack, say); two tensors that map to one name are refused."""
+
+    def __init__(self, directory: str | os.PathLike, canonical_name: Callable[[str], str] | None = None) -> None:
+        from contextlib import ExitStack
+
+        from safetensors import safe_open
+
+        files = sorted(Path(directory).glob("*.safetensors"))
+        if not files:
+            raise FileNotFoundError(f"No .safetensors files found in {Path(directory)}")
+        canonical_name = canonical_name or (lambda name: name)
+        self._files = ExitStack()
+        self._where: dict[str, tuple[Any, str]] = {}
+        try:
+            for path in files:
+                file = self._files.enter_context(safe_open(str(path), framework="np"))
+                for raw in file.keys():
+                    name = canonical_name(raw)
+                    if name in self._where:
+                        raise RuntimeError(f"{raw}: collides with another tensor already read as {name}")
+                    self._where[name] = (file, raw)
+        except BaseException:
+            self._files.close()
+            raise
+        self.names: frozenset[str] = frozenset(self._where)
+
+    def __enter__(self) -> "HfCheckpoint":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._files.close()
+
+    def shape(self, name: str) -> tuple[int, ...]:
+        """The shape of *name*, from the file header. Raises if it is not stored as a float."""
+        file, raw = self._where[name]
+        header = file.get_slice(raw)
+        if (dtype := header.get_dtype()) not in _FLOAT_DTYPES:
+            raise RuntimeError(f"{raw}: stored as {dtype}; only {', '.join(_FLOAT_DTYPES)} checkpoints load")
+        return tuple(header.get_shape())
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        file, raw = self._where[name]
+        self.shape(name)
+        return np.asarray(file.get_tensor(raw)).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class LoadResult:
+    loaded: tuple[str, ...]  # parameters assigned from the checkpoint
+    left_at_init: tuple[str, ...]  # parameters of the model the layout does not map
+    unused: tuple[str, ...]  # checkpoint tensors no parameter reads
+
+    def __str__(self) -> str:
+        lines = [f"Loaded {len(self.loaded)} parameters."]
+        if self.left_at_init:
+            lines.append(
+                f"Left at their initial values: {len(self.left_at_init)} parameters the checkpoint has no tensor for:"
+            )
+            lines += [f"  - {name}" for name in self.left_at_init]
+        if self.unused:
+            lines.append(f"Note: {len(self.unused)} checkpoint tensors were not used:")
+            lines += [f"  - {name}" for name in self.unused]
+        return "\n".join(lines)
+
+
+def load_hf(
+    model: Any,
+    layout: Mapping[str, HfTensors],
+    directory: str | os.PathLike,
+    canonical_name: Callable[[str], str] | None = None,
+    aliases: Mapping[str, str] | None = None,
+) -> LoadResult:
+    """Load the HuggingFace checkpoint in *directory* into the parameters of *model* that *layout* maps.
+
+    Each parameter is assembled from its HF tensors (``assemble_hf_tensors``) and its rows are zero-padded up to the
+    parameter's own (a vocab rounded up to a tile). A tensor missing from the files is read under ``aliases[name]``
+    when given (an untied model's ``lm_head.weight`` from a tied checkpoint's embedding, say). Every check runs before
+    any parameter is written, so a failed load leaves the model unchanged. A parameter of the model that *layout* does
+    not map keeps its value and is reported (a LoRA adapter, say).
+
+    Raises:
+        FileNotFoundError: *directory* has no .safetensors files.
+        RuntimeError: *layout* maps a parameter the model lacks; the checkpoint lacks a tensor; a tensor is not
+            stored as a float, or its shape is not the one the model's config implies.
+    """
+    import ttml
+
+    parameters = model.parameters()
+    if unknown := sorted(set(layout) - set(parameters)):
+        raise RuntimeError(f"the layout maps parameters the model does not have: {unknown}")
+    aliases = dict(aliases or {})
+    with HfCheckpoint(directory, canonical_name) as checkpoint:
+
+        def source(name: str) -> str | None:
+            if name in checkpoint.names:
+                return name
+            alias = aliases.get(name)
+            return alias if alias in checkpoint.names else None
+
+        missing = sorted(t.name for held in layout.values() for t in held.tensors if source(t.name) is None)
+        if missing:
+            detail = "".join(f"\n  {name}" for name in missing)
+            raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}")
+        for held in layout.values():
+            for tensor in held.tensors:
+                shape = checkpoint.shape(source(tensor.name))
+                if shape != tuple(tensor.shape):
+                    raise RuntimeError(
+                        f"{source(tensor.name)}: has shape {list(shape)}; the model's config implies {list(tensor.shape)}"
+                    )
+        for name, held in layout.items():
+            param = parameters[name]
+            shape = tuple(int(n) for n in ttml.Sharding.from_tensor(param).global_shape)
+            rows, cols = (shape[-2], shape[-1])
+            needed = 1 if held.is_row_vector else sum(t.rows for t in held.tensors)
+            width = sum(t.shape[0] for t in held.tensors) if held.is_row_vector else None
+            if needed > rows or (width is not None and width != cols):
+                raise RuntimeError(f"{name}: the checkpoint gives it {needed} rows, but it has {list(shape)}")
+
+        used: set[str] = set()
+        for name, held in layout.items():
+            values = {tensor.name: checkpoint[source(tensor.name)] for tensor in held.tensors}
+            used.update(source(tensor.name) for tensor in held.tensors)
+            array = assemble_hf_tensors(values, held)
+            param = parameters[name]
+            sharding = ttml.Sharding.from_tensor(param)
+            shape = tuple(int(n) for n in sharding.global_shape)
+            if array.shape[0] < shape[-2]:
+                array = np.concatenate([array, np.zeros((shape[-2] - array.shape[0], array.shape[1]), array.dtype)])
+            ttml.autograd.assign_numpy(param, array.reshape(shape), mapper=sharding.derive_mapper())
+        unused = tuple(sorted(checkpoint.names - used))
+    return LoadResult(
+        loaded=tuple(layout),
+        left_at_init=tuple(sorted(set(parameters) - set(layout))),
+        unused=unused,
+    )
 
 
 def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Sequence[int]) -> None:
