@@ -54,6 +54,9 @@ void bind_global_typecast(nb::module_& mod) {
                 -  Narrowing to UINT8 or INT8 truncates towards zero and wraps modulo 256; it does not saturate.
                 -  Widening from INT8 sign-extends to INT32 and UINT32, but clamps negatives to 0 for UINT16.
                 -  If preallocated output tensor is used, it must match the input tensor's shape and layout.
+                -  MX formats (``ttnn.MX_DTYPES``) exist in TILE layout only. An MX tensor can be cast to or from
+                   BFLOAT16, FLOAT32 or another MX format; casts between an MX format and an integer or fp8 type
+                   are rejected (cast through BFLOAT16 first).
         )doc";
 
     ttnn::bind_function<"typecast">(
