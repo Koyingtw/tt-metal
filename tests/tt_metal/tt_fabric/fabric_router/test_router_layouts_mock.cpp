@@ -90,7 +90,7 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             direction,
             false,
             counts);
-        const auto rt_args = builder.get_runtime_args();
+        const auto rt_args = builder.get_runtime_args(0);
         EXPECT_EQ(rt_args.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
         EXPECT_EQ(

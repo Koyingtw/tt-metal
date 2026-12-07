@@ -225,10 +225,11 @@ FORCE_INLINE void init_router() {
 // Runtime args
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The router's runtime args (erisc_datamover_builder.cpp get_runtime_args): sender-channel connection semaphores and
-// producer-cursor blocks, then per VC the downstream connections (see DownstreamArgs; VC1's only on VC1 routers, VC2's
-// only where it forwards), then the downstream teardown semaphores (VC0's connections, then VC1's, then VC2's), then
-// the UDM relay block.
+// The router's runtime args (erisc_datamover_builder.cpp get_runtime_args), each block only on an ERISC whose role
+// reads it: for the sender role, the sender-channel connection semaphores and producer-cursor blocks; for the receiver
+// role, per VC the downstream connections (see DownstreamArgs; VC1's only on VC1 routers, VC2's only where it
+// forwards), then the downstream teardown semaphores (VC0's connections, then VC1's, then VC2's), then the UDM relay
+// block. A field of a role this ERISC doesn't have is left unset.
 template <size_t N>
 struct VcDownstreamArgs {
     uint32_t mask;
@@ -290,7 +291,6 @@ FORCE_INLINE void read_vc_downstream_args(VcDownstreamArgs<N>& a, size_t& i) {
     for (auto& v : a.location_info) {
         v = get_arg_val<uint32_t>(i++);
     }
-    i += N;  // buffer-index semaphores (unused by router-to-router connections)
 }
 
 // UDM: the relay block (RelayArgs); there is none on other routers (R is then NoRelayArgs).
@@ -312,23 +312,27 @@ FORCE_INLINE void read_relay_args(R& r, size_t& i) {
 
 __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
     size_t i = 0;
-    for (auto& v : a.connection_semaphores) {
-        v = get_arg_val<uint32_t>(i++);
+    if constexpr (is_sender_role) {
+        for (auto& v : a.connection_semaphores) {
+            v = get_arg_val<uint32_t>(i++);
+        }
+        for (auto& v : a.producer_cursors) {
+            v = get_arg_val<uint32_t>(i++);
+        }
     }
-    for (auto& v : a.producer_cursors) {
-        v = get_arg_val<uint32_t>(i++);
+    if constexpr (is_receiver_role) {
+        read_vc_downstream_args(a.vc0_args, i);
+        if constexpr (has_vc1) {
+            read_vc_downstream_args(a.vc1_args, i);
+        }
+        if constexpr (vc2_forwards) {
+            read_vc_downstream_args(a.vc2_args, i);
+        }
+        for (auto& v : a.teardown_sems) {
+            v = get_arg_val<uint32_t>(i++);
+        }
+        read_relay_args(a.relay, i);
     }
-    read_vc_downstream_args(a.vc0_args, i);
-    if constexpr (has_vc1) {
-        read_vc_downstream_args(a.vc1_args, i);
-    }
-    if constexpr (vc2_forwards) {
-        read_vc_downstream_args(a.vc2_args, i);
-    }
-    for (auto& v : a.teardown_sems) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    read_relay_args(a.relay, i);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

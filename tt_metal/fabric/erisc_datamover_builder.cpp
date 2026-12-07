@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -1811,17 +1812,29 @@ FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_me
     return map;
 }
 
-std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
+std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args(uint32_t risc_id) const {
     // the device reads MAX_NUM_SENDER_CHANNELS of each: the fabric's ceiling
     const uint32_t max_sender_channels = builder_config::get_max_sender_channel_count(
         fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards);
+    // Each block goes only to an ERISC whose role reads it: the router's is_sender_role / is_receiver_role, from the
+    // same IS_SENDER_CHANNEL_<i>_SERVICED / IS_RECEIVER_CHANNEL_<i>_SERVICED args get_compile_time_args emits.
+    const auto& sender_serviced = this->is_sender_channel_serviced_.at(risc_id);
+    const auto& receiver_serviced = this->is_receiver_channel_serviced_.at(risc_id);
+    const bool sender_role =
+        std::any_of(sender_serviced.begin(), sender_serviced.begin() + max_sender_channels, std::identity{});
+    const bool receiver_role = std::ranges::any_of(receiver_serviced, std::identity{});
     std::vector<uint32_t> rt_args;
-    rt_args.reserve(2 * max_sender_channels);
-    for (uint32_t i = 0; i < max_sender_channels; i++) {
-        rt_args.push_back(static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[i]));
+    if (sender_role) {
+        rt_args.reserve(2 * max_sender_channels);
+        for (uint32_t i = 0; i < max_sender_channels; i++) {
+            rt_args.push_back(static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[i]));
+        }
+        for (uint32_t i = 0; i < max_sender_channels; i++) {
+            rt_args.push_back(static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[i]));
+        }
     }
-    for (uint32_t i = 0; i < max_sender_channels; i++) {
-        rt_args.push_back(static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[i]));
+    if (!receiver_role) {
+        return rt_args;
     }
 
     // Pack VC0 runtime args

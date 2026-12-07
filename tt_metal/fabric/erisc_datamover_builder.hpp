@@ -498,7 +498,8 @@ public:
     // Helper for `get_compile_time_args`
     void get_telemetry_compile_time_args(uint32_t risc_id, std::unordered_map<std::string, uint32_t>& named_args) const;
 
-    [[nodiscard]] std::vector<uint32_t> get_runtime_args() const;
+    // The runtime args of the router on ERISC risc_id: only the blocks its sender/receiver role reads.
+    [[nodiscard]] std::vector<uint32_t> get_runtime_args(uint32_t risc_id) const;
 
     void connect_to_downstream_edm(FabricDatamoverBuilderBase* downstream_builder);
 

@@ -217,14 +217,6 @@ void StaticSizedChannelConnectionWriterAdapter::pack_inbound_channel_rt_args(
                     this->downstream_edm_worker_location_info_addresses[vc_idx][compact_idx].value_or(0));
             }
         }
-
-        // Pack buffer index semaphore addresses (dense packed based on mask)
-        for (size_t compact_idx = 0; compact_idx < builder_config::num_downstream_edms_2d_vc1_wide; compact_idx++) {
-            if (mask & (1 << compact_idx)) {
-                args_out.push_back(
-                    this->downstream_edm_buffer_index_semaphore_addresses[vc_idx][compact_idx].value_or(0));
-            }
-        }
     } else {
         // For 1D: single downstream connection (only VC0 supported)
         TT_FATAL(vc_idx == 0, "VC1 is not supported for 1D routing");
@@ -240,7 +232,6 @@ void StaticSizedChannelConnectionWriterAdapter::pack_inbound_channel_rt_args(
             this->pack_downstream_noc_y_rt_arg(vc_idx),
             static_cast<uint32_t>(this->downstream_edm_worker_registration_addresses[vc_idx][0].value_or(0)),
             static_cast<uint32_t>(this->downstream_edm_worker_location_info_addresses[vc_idx][0].value_or(0)),
-            static_cast<uint32_t>(this->downstream_edm_buffer_index_semaphore_addresses[vc_idx][0].value_or(0)),
         };
 
         args_out.reserve(args_out.size() + rt_args.size());
