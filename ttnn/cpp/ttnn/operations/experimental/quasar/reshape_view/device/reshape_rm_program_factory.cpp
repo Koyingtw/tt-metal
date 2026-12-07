@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -170,7 +171,7 @@ ProgramDescriptor ReshapeViewRMProgramFactory::create_descriptor(
     const uint32_t cb_size1 = dest_slot_size_bytes * num_dest_write_slots;
 
     const auto props = tt::tt_metal::experimental::get_device_properties(*device);
-    const uint32_t write_alignment = dst_buffer->is_dram() ? props.dram_alignment() : props.node_local_mem_alignment();
+    const uint32_t write_alignment = output.mesh_buffer().alignment();
     const uint32_t noc_write_align = std::min(write_alignment, props.node_local_mem_alignment());
     const uint32_t dest_write_size_bytes =
         pages_noc_aligned ? dest_page_size_bytes : tt::align(dest_page_size_bytes, noc_write_align);
