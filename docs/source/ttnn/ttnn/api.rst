@@ -113,6 +113,7 @@ Core
    ttnn.load_tensor
    ttnn.read_ahead
    ttnn.reallocate
+   ttnn.release_load_staging
    ttnn.split_work_to_cores
    ttnn.to_device
    ttnn.to_dtype

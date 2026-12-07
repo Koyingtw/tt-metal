@@ -522,6 +522,7 @@ ttnn.Tensor.__getitem__ = lambda self, *args, **kwargs: ttnn.operations.core.__g
 
 as_tensor_cache_repair = ttnn.operations.core.as_tensor_cache_repair
 read_ahead = ttnn.operations.core.read_ahead
+release_load_staging = ttnn.operations.core.release_load_staging
 
 from ttnn.operations.matmul import (
     MatmulMultiCoreReuseProgramConfig,
