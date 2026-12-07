@@ -20,6 +20,8 @@ namespace ttnn::prim {
 struct GroupNormInterleavedPlan {
     bool replay_group_1 = false;
     bool replay_group_2 = false;
+    // Resolved num_out_blocks; empty when the plan does not apply (sharded or non-Welford).
+    std::optional<std::uint32_t> num_out_blocks;
 };
 
 struct GroupNormDeviceOperation {
