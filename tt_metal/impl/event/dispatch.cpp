@@ -165,8 +165,15 @@ void issue_record_event_commands(
 void issue_wait_for_event_commands(
     uint8_t cq_id, uint8_t event_cq_id, SystemMemoryManager& sysmem_manager, uint32_t event_id) {
     MetalContext& metal_ctx = sysmem_manager.metal_context();
+    // On Quasar, stall cq_prefetch until WAIT_MEMORY completes (or is released by quiesce) so commands queued behind
+    // an unfulfilled cross-CQ event wait are never relayed into dispatch_cb / dispatch_s_cb before the cut.
+    const bool stall_prefetch = metal_ctx.get_cluster().arch() == ARCH::QUASAR;
     tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
-    calculator.add_dispatch_wait();
+    if (stall_prefetch) {
+        calculator.add_dispatch_wait_with_prefetch_stall();
+    } else {
+        calculator.add_dispatch_wait();
+    }
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
 
     void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, cq_id);
@@ -180,8 +187,13 @@ void issue_wait_for_event_commands(
     uint32_t last_completed_event_address =
         event_cq_id == 0 ? completion_q0_last_event_addr : completion_q1_last_event_addr;
 
-    command_sequence.add_dispatch_wait(
-        CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_MEMORY, last_completed_event_address, 0, event_id);
+    if (stall_prefetch) {
+        command_sequence.add_dispatch_wait_with_prefetch_stall(
+            CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_MEMORY, last_completed_event_address, 0, event_id);
+    } else {
+        command_sequence.add_dispatch_wait(
+            CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_MEMORY, last_completed_event_address, 0, event_id);
+    }
 
     sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, cq_id);
 
