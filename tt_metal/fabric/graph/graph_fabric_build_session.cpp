@@ -5,6 +5,7 @@
 #include "graph_fabric_build_session.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 
 #include <enchantum/enchantum.hpp>
@@ -104,12 +105,13 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             enchantum::to_string(topology));
         auto taken = mgd_ports;
         if (fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards) {
-            domain_ports = ports_from_domain_links(
-                fabric_context.get_inter_domain_mesh().vc2_links, mgd_ports, control_plane.get_mesh_graph());
+            const auto& domain = fabric_context.get_inter_domain_mesh();
+            domain_ports = ports_from_domain_links(domain.vc2_links, mgd_ports, control_plane.get_mesh_graph());
             for (const auto& p : domain_ports) {
                 ports.push_back(p.port);
                 taken.push_back(p.port);
             }
+            ports = on_vc2_planes(ports, domain, control_plane.get_domain_routing_plane_count());
         }
         perimeter_ = perimeter_ports(
             unused_links(
@@ -128,14 +130,17 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             down,
             domain_ports.size());
         // a landing feeds its own plane's routers: none on a plane where the chip has other routers but none there (a
-        // chip without routers is its whole domain: a landing only delivers)
+        // chip without routers is its whole domain: a landing only delivers), nor beyond the planes VC2 routes on
         std::map<FabricNodeId, std::set<uint32_t>> planes;
         for (const auto& p : ports) {
             planes[p.node].insert(p.plane);
         }
+        const auto vc2_planes = fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards
+                                    ? control_plane.get_domain_routing_plane_count()
+                                    : std::numeric_limits<size_t>::max();
         const auto routed = [&](const PerimeterPort& p) {
             const auto it = planes.find(p.node);
-            return p.link_trained && (it == planes.end() || it->second.contains(p.plane));
+            return p.link_trained && p.plane < vc2_planes && (it == planes.end() || it->second.contains(p.plane));
         };
         std::vector<PerimeterPort> with_routers;
         std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), routed);
@@ -163,7 +168,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         .wrap_around_meshes = wrap_around_meshes};
     if (options.vc_config.vc2_forwards) {
         const auto& domain = fabric_context.get_inter_domain_mesh();
-        check_vc2_planes(ports, domain);
+        check_vc2_planes(ports, domain, control_plane.get_domain_routing_plane_count());
         options.vc2_directions = vc2_directions(ports, domain);
         for (const auto& [node, chip] : domain.domain_chip) {
             log_info(tt::LogFabric, "fabric graph: VC2 domain chip {} is {}", chip, node);
