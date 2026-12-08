@@ -191,7 +191,17 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     // Program specific checks
     if ((device->l1_size_per_core() * 0.9) < cb_size_sum_bytes) {
         use_large_kernel = true;
-        exact_fp32_softmax = false;
+        if (exact_fp32_softmax) {
+            exact_fp32_softmax = false;
+            block_size = fp32_dest_acc_en ? 4 : 8;
+            if (Wt % block_size != 0) {
+                const std::uint32_t divisor = static_cast<std::uint32_t>(tt::tt_metal::find_max_divisor(Wt, block_size));
+                if (tt::div_up(Wt, block_size) == Wt / divisor) {
+                    block_size = divisor;
+                }
+            }
+            out0_t = block_size * 2;
+        }
         const std::uint32_t streamed_entry_bytes =
             in0_tile_size + (2 * im_tile_size) + (has_mask ? im_tile_size + mask_tile_size : 0);
         const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) +
@@ -628,10 +638,13 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
 
     // Balance DRAM read/write traffic across NOC_0 and NOC_1 on 1xx multi-core DRAM ops by swapping
     // reader/writer NOC assignments on the rightmost quarter of the grid (each core keeps dedicated NOCs).
-    const bool dram_io = (input_tensor.buffer()->buffer_type() == BufferType::DRAM) ||
-                         (output_tensor.buffer()->buffer_type() == BufferType::DRAM);
-    const bool enable_dual_noc =
-        !has_mask && dram_io && (device->arch() != tt::ARCH::QUASAR) && (grid_size.x >= 4) && (num_cores >= 4);
+    const std::uint64_t dram_io_bytes =
+        (input_tensor.buffer()->buffer_type() == BufferType::DRAM ? input_tensor.buffer()->size() : 0ULL) +
+        (output_tensor.buffer()->buffer_type() == BufferType::DRAM ? output_tensor.buffer()->size() : 0ULL);
+    // Require >= 6 MiB of DRAM traffic so the extra work-unit dispatch (~1-1.5 us) never hurts small BF16/BFP8 ops.
+    constexpr std::uint64_t kDualNocMinDramBytes = 6ULL * 1024 * 1024;
+    const bool enable_dual_noc = !has_mask && (dram_io_bytes >= kDualNocMinDramBytes) &&
+                                 (device->arch() != tt::ARCH::QUASAR) && (grid_size.x >= 4) && (num_cores >= 4);
     const std::uint32_t alt_noc_x_start = (3 * grid_size.x) / 4;
     auto use_alt_noc = [&](const CoreCoord& c) -> bool { return c.x >= alt_noc_x_start; };
 
