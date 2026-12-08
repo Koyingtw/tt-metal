@@ -905,6 +905,133 @@ inline void _calculate_sfpu_binary_bcast_row_full_tile_(
 }
 
 // ============================================================================
+// Pre-broadcast column-vector fill + multi-tile compile-time-immediate apply
+// ============================================================================
+//
+// _calculate_sfpu_bcast_col_fill_<NEGATE>(dst_col):
+//   Replicates column 0 of DST[dst_col] across all 32 columns of every row
+//   (optionally negating) using the bit-exact col-0 mask + rotate-add path.
+//   Call once per row after a row-reduce (MAX or SUM/recip) so subsequent
+//   blocks skip the 22-cycle col-0 broadcast per tile.
+//
+// _calculate_sfpu_prebcast_col_block_<BINOP, NUM_TILES>():
+//   Applies DST[t] = DST[t] OP DST[NUM_TILES] for t in [0, NUM_TILES)
+//   (NUM_TILES in {1, 2, 3}), where DST[NUM_TILES] holds a pre-broadcast
+//   column tile. Uses compile-time immediate DEST addresses (1 instr/cycle on
+//   TRISC1) and only touches LREG0..5 — leaving LREG6, LREG12..14 (exp
+//   constants), and the replay buffer untouched so exp_tile_init persists
+//   across all blocks of the row.
+
+template <bool NEGATE>
+inline void _calculate_sfpu_bcast_col_fill_(
+    std::uint32_t dst_index_col,
+    [[maybe_unused]] std::uint32_t unused_in1,
+    [[maybe_unused]] std::uint32_t unused_out) {
+    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    const std::uint32_t base = dst_index_col * DEST_TILE_SIZE_RAW;
+
+    auto fill_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
+        for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; band++) {
+            const std::uint32_t band_off = band * ROW_BAND_STRIDE;
+            const std::uint32_t slot0 = base + left_face_base + band_off;
+            const std::uint32_t slot1 = slot0 + ODD_COLS_OFFSET;
+            const std::uint32_t slot2 = base + right_face_base + band_off;
+            const std::uint32_t slot3 = slot2 + ODD_COLS_OFFSET;
+
+            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, slot0);
+            TTI_REPLAY(REPLAY_SLOT_BROADCAST, REPLAY_LEN_BROADCAST, 0, 0);
+            _broadcast_stage3_preserve_data_();
+            if constexpr (NEGATE) {
+                TTI_SFPMOV(0, LREG_BCAST, LREG_BCAST, 1 /* SFPMOV_MOD1_NEGATE */);
+                TTI_SFPNOP;
+            }
+            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot0);
+            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot1);
+            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot2);
+            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot3);
+        }
+    };
+
+    fill_half(FACE0_BASE, FACE1_BASE);
+    fill_half(FACE2_BASE, FACE3_BASE);
+}
+
+template <BinaryOp BINOP, std::uint32_t TILE_IDX, std::uint32_t LEFT_ADDR, std::uint32_t RIGHT_ADDR>
+inline void _apply_prebcast_col_tile_band_imm_() {
+    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    constexpr std::uint32_t BASE = TILE_IDX * DEST_TILE_SIZE_RAW;
+    constexpr std::uint32_t S0 = BASE + LEFT_ADDR;
+    constexpr std::uint32_t S1 = BASE + LEFT_ADDR + ODD_COLS_OFFSET;
+    constexpr std::uint32_t S2 = BASE + RIGHT_ADDR;
+    constexpr std::uint32_t S3 = BASE + RIGHT_ADDR + ODD_COLS_OFFSET;
+
+    TTI_SFPLOAD(LREG_DATA0, IM, ADDR_MOD_7, S0);
+    TTI_SFPLOAD(LREG_DATA1, IM, ADDR_MOD_7, S1);
+    TTI_SFPLOAD(LREG_DATA2, IM, ADDR_MOD_7, S2);
+    TTI_SFPLOAD(LREG_DATA3, IM, ADDR_MOD_7, S3);
+
+    if constexpr (BINOP == BinaryOp::ADD) {
+        TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA0, 0);
+        TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA1, 0);
+        TTI_SFPADD(LREG_DATA2, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA2, 0);
+        TTI_SFPADD(LREG_DATA3, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA3, 0);
+    } else if constexpr (BINOP == BinaryOp::MUL) {
+        TTI_SFPMUL(LREG_DATA0, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA0, 0);
+        TTI_SFPMUL(LREG_DATA1, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA1, 0);
+        TTI_SFPMUL(LREG_DATA2, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA2, 0);
+        TTI_SFPMUL(LREG_DATA3, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA3, 0);
+    } else {
+        static_assert(BINOP == BinaryOp::ADD || BINOP == BinaryOp::MUL, "Pre-bcast col block only supports ADD, MUL");
+    }
+
+    TTI_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, S0);
+    TTI_SFPSTORE(LREG_DATA1, IM, ADDR_MOD_7, S1);
+    TTI_SFPSTORE(LREG_DATA2, IM, ADDR_MOD_7, S2);
+    TTI_SFPSTORE(LREG_DATA3, IM, ADDR_MOD_7, S3);
+}
+
+template <BinaryOp BINOP, std::uint32_t NUM_TILES, std::uint32_t LEFT_ADDR, std::uint32_t RIGHT_ADDR>
+inline void _process_prebcast_col_band_imm_() {
+    static_assert(NUM_TILES >= 1 && NUM_TILES <= 3, "Pre-bcast col block supports 1..3 tiles");
+    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    constexpr std::uint32_t COL_ADDR = NUM_TILES * DEST_TILE_SIZE_RAW + LEFT_ADDR;
+
+    TTI_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, COL_ADDR);
+    _apply_prebcast_col_tile_band_imm_<BINOP, 0, LEFT_ADDR, RIGHT_ADDR>();
+    if constexpr (NUM_TILES >= 2) {
+        _apply_prebcast_col_tile_band_imm_<BINOP, 1, LEFT_ADDR, RIGHT_ADDR>();
+    }
+    if constexpr (NUM_TILES >= 3) {
+        _apply_prebcast_col_tile_band_imm_<BINOP, 2, LEFT_ADDR, RIGHT_ADDR>();
+    }
+}
+
+template <BinaryOp BINOP, std::uint32_t NUM_TILES>
+inline void _calculate_sfpu_prebcast_col_block_imm_() {
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE0_BASE + 0 * ROW_BAND_STRIDE, FACE1_BASE + 0 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE0_BASE + 1 * ROW_BAND_STRIDE, FACE1_BASE + 1 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE0_BASE + 2 * ROW_BAND_STRIDE, FACE1_BASE + 2 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE0_BASE + 3 * ROW_BAND_STRIDE, FACE1_BASE + 3 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE2_BASE + 0 * ROW_BAND_STRIDE, FACE3_BASE + 0 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE2_BASE + 1 * ROW_BAND_STRIDE, FACE3_BASE + 1 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE2_BASE + 2 * ROW_BAND_STRIDE, FACE3_BASE + 2 * ROW_BAND_STRIDE>();
+    _process_prebcast_col_band_imm_<BINOP, NUM_TILES, FACE2_BASE + 3 * ROW_BAND_STRIDE, FACE3_BASE + 3 * ROW_BAND_STRIDE>();
+}
+
+template <BinaryOp BINOP>
+inline void _calculate_sfpu_prebcast_col_block_(
+    std::uint32_t /*unused_in0*/,
+    std::uint32_t dst_index_col,
+    [[maybe_unused]] std::uint32_t unused_out) {
+    switch (dst_index_col) {
+        case 3: _calculate_sfpu_prebcast_col_block_imm_<BINOP, 3>(); return;
+        case 2: _calculate_sfpu_prebcast_col_block_imm_<BINOP, 2>(); return;
+        case 1: _calculate_sfpu_prebcast_col_block_imm_<BINOP, 1>(); return;
+        default: return;
+    }
+}
+
+// ============================================================================
 // Public API
 // ============================================================================
 

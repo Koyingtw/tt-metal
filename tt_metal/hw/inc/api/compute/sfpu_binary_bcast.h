@@ -182,6 +182,55 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
     }
 }
 
+#ifndef ARCH_QUASAR
+// Replicate column 0 of `dst_col_vec_idx` across all 32 columns in place (optionally negating).
+// Requires a prior `sfpu_bcast_col_init()` call.
+template <bool NEGATE = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_bcast_col_fill(uint32_t dst_col_vec_idx) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_bcast_col_fill_,
+        (NEGATE),
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        VectorMode::None)));
+}
+
+// Apply `DST[t] += DST[num_tiles]` for `t in [0, num_tiles)` (`num_tiles` in {1, 2, 3}),
+// where `DST[num_tiles]` holds a pre-broadcast column tile (all columns equal to col 0).
+// Uses compile-time immediate DEST addresses and only LREG0..5, preserving LREG6, LREG12..14,
+// and replay slots across calls.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_add_prebcast_col_block(uint32_t num_tiles) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_prebcast_col_block_,
+        (ckernel::BinaryOp::ADD),
+        0,
+        num_tiles,
+        0,
+        VectorMode::None)));
+}
+
+// Apply `DST[t] *= DST[num_tiles]` for `t in [0, num_tiles)` (`num_tiles` in {1, 2, 3}),
+// where `DST[num_tiles]` holds a pre-broadcast column tile (all columns equal to col 0).
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_mul_prebcast_col_block(uint32_t num_tiles) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_prebcast_col_block_,
+        (ckernel::BinaryOp::MUL),
+        0,
+        num_tiles,
+        0,
+        VectorMode::None)));
+}
+#endif
+
 // clang-format off
 /**
  * One 4-row band of the column broadcast: rows `4 * data_band .. +3` of

@@ -119,9 +119,17 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     const tt::DataFormat sum_scaler_cb_data_format = acc_cb_data_format;
     const std::uint32_t sum_scaler_tile_size = acc_tile_size;
 
-    // Fixed block size that maximizes dest register usage: 4 with fp32 accumulation, 8 otherwise.
+    // Exact-FP32 SFPU softmax path: avoids FPU TF32/BF16 mantissa truncation on FP32 inputs when
+    // accurate numeric-stable softmax without attention mask is requested on the small kernel.
+    // Uses 1 DEST slot for the column-broadcast vector (max / 1/sum), leaving up to 3 data tiles/block.
+    bool exact_fp32_softmax =
+        (arch != tt::ARCH::QUASAR) && (in0_cb_data_format == tt::DataFormat::Float32) && fp32_dest_acc_en &&
+        !math_approx_mode && attributes.numeric_stable && !has_mask;
+
+    // Fixed block size that maximizes dest register usage: 3 for exact FP32 SFPU (1 slot for col bcast),
+    // 4 with fp32 accumulation, 8 otherwise.
     // Widths not divisible by block_size are handled by the kernels via a clamped final block.
-    std::uint32_t block_size = fp32_dest_acc_en ? 4 : 8;
+    std::uint32_t block_size = exact_fp32_softmax ? 3 : (fp32_dest_acc_en ? 4 : 8);
 
     // Prefer an exact divisor of Wt when it costs no extra register batches: uniform blocks keep every
     // CB capacity a multiple of the block, so no fifo needs realignment between tile rows.
@@ -178,9 +186,12 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
             (im3_t * im_tile_size) + (in3_t * fused_attention_scale_tile_size) + (in4_t * mask_tile_size);
     }
 
+    const std::uint32_t row_stride = tt::div_up(Wt, block_size) * block_size;
+
     // Program specific checks
     if ((device->l1_size_per_core() * 0.9) < cb_size_sum_bytes) {
         use_large_kernel = true;
+        exact_fp32_softmax = false;
         const std::uint32_t streamed_entry_bytes =
             in0_tile_size + (2 * im_tile_size) + (has_mask ? im_tile_size + mask_tile_size : 0);
         const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) +
@@ -204,6 +215,29 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         im3_t = large_kernel_cb_size;
         // c_4 is streamed a pass at a time too, and both large kernels align its pad to cb_length_t.
         in4_t = large_kernel_cb_size;
+    } else if (
+        input_tensor.memory_config().buffer_type() == BufferType::DRAM &&
+        output_tensor.memory_config().buffer_type() == BufferType::DRAM) {
+        // Double-buffer in0 and out0 to 2 full rows (2 * row_stride) when DRAM-backed and well within
+        // L1 budget so the reader can prefetch row r+1 while compute runs numeric-stable max/sub/exp on
+        // row r, and the writer can drain row r-1 concurrently without stalling compute. Each row pads
+        // only to row_stride so both slots stay aligned with zero mid-row FIFO wrap.
+        const std::uint32_t l1_double_buf_cap = static_cast<std::uint32_t>(device->l1_size_per_core() * 0.75);
+        const std::uint32_t target_row_cb_t = 2 * row_stride;
+        if (in0_t < target_row_cb_t) {
+            const std::uint32_t extra_in0_bytes = (target_row_cb_t - in0_t) * in0_tile_size;
+            if (cb_size_sum_bytes + extra_in0_bytes <= l1_double_buf_cap) {
+                in0_t = target_row_cb_t;
+                cb_size_sum_bytes += extra_in0_bytes;
+            }
+        }
+        if (out0_t < target_row_cb_t) {
+            const std::uint32_t extra_out0_bytes = (target_row_cb_t - out0_t) * out0_tile_size;
+            if (cb_size_sum_bytes + extra_out0_bytes <= l1_double_buf_cap) {
+                out0_t = target_row_cb_t;
+                cb_size_sum_bytes += extra_out0_bytes;
+            }
+        }
     }
     if (!use_large_kernel) {
         TT_FATAL(
@@ -372,6 +406,18 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
+    if (exact_fp32_softmax) {
+        compute_defines["EXACT_FP32_SOFTMAX"] = "1";
+    }
+
+    // Per-row FIFO realignment padding shared by reader, compute, and writer.
+    // When a CB holds a multiple of row_stride (>= Wt), padding each row only to row_stride aligns
+    // every row to a slot boundary without wasting double-buffered capacity.
+    const bool pad_to_fifo_base = Wt > 0 && block_size > 0 && (Wt % block_size) != 0;
+    const std::uint32_t in0_pad_cycle = (in0_t >= row_stride && in0_t % row_stride == 0) ? row_stride : in0_t;
+    const std::uint32_t in0_pad = pad_to_fifo_base ? ((in0_pad_cycle - (Wt % in0_pad_cycle)) % in0_pad_cycle) : 0;
+    const std::uint32_t out0_pad_cycle = (out0_t >= row_stride && out0_t % row_stride == 0) ? row_stride : out0_t;
+    const std::uint32_t out0_pad = pad_to_fifo_base ? ((out0_pad_cycle - (Wt % out0_pad_cycle)) % out0_pad_cycle) : 0;
 
     // ---- Reader kernel ----
     Group<DFBBinding> reader_bindings = {
@@ -403,8 +449,14 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         // The large reader pads in0/fused_attn so each streamed pass ends on the fifo base.
         reader_cta.insert({"dfb_length", dfb_length});
     } else {
-        // The small reader pads in0 up to this capacity so its fifo ends each tile row on the base.
-        reader_cta.insert({"in0_t", in0_t});
+        // The small reader pads in0 up to the slot boundary so its fifo ends each tile row aligned.
+        reader_cta.insert({"in0_pad", in0_pad});
+        // When compute waits for all Wt tiles upfront (numeric_stable without mask/padding), batching
+        // DRAM reads up to 16 tiles per barrier eliminates serial round-trip stalls without delaying compute.
+        const std::uint32_t in0_read_blk =
+            (small_kernel_numeric_stable_uses_cb_in0_at_wt && in0_t >= Wt) ? std::min<std::uint32_t>(Wt, 16)
+                                                                           : block_size;
+        reader_cta.insert({"in0_read_blk", in0_read_blk});
     }
     if (has_mask && attributes.is_causal_mask) {
         const std::uint32_t num_tiles_causal_mask = tensor_args.mask.value().padded_shape()[-1] *
@@ -426,6 +478,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     };
 
     // ---- Writer kernel ----
+    const std::uint32_t out0_write_blk =
+        (!use_large_kernel && out0_t >= row_stride) ? std::min<std::uint32_t>(Wt, 8) : block_size;
     KernelSpec writer{
         .unique_id = WRITER,
         .source =
@@ -437,7 +491,11 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
                  .accessor_name = "mask_padded",
                  .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = DST, .accessor_name = "dst"}},
-        .compile_time_args = {{"num_datum_padded", num_datum_padded}, {"tile_hw", tile_height * tile_width}},
+        .compile_time_args =
+            {{"num_datum_padded", num_datum_padded},
+             {"tile_hw", tile_height * tile_width},
+             {"out0_pad", out0_pad},
+             {"out0_write_blk", out0_write_blk}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "tile_offset", "blk", "mask_padded_data", "Wt"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -503,45 +561,50 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
 
     // Compute hardware config (Style A). Legacy defaulted unpack_to_dest_mode (=> UnpackToSrc); Metal 2.0
     // requires an explicit entry for every Float32 DFB the compute consumes under enable_32_bit_dest.
+    // The exact-FP32 SFPU path unpacks Float32 data/intermediate buffers directly into DEST to preserve
+    // full IEEE-754 32-bit mantissas without TF32 SrcA truncation.
     auto compute_hw = ttnn::to_compute_hardware_config(attributes.compute_kernel_config);
     if (fp32_dest_acc_en) {
         auto& gen1 = compute_hw;
-        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt) {
+        const auto fp32_data_unpack_mode =
+            exact_fp32_softmax ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
+        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt, tt::tt_metal::UnpackMode mode) {
             if (fmt == tt::DataFormat::Float32) {
-                gen1.unpack_modes.insert({name, tt::tt_metal::UnpackMode::UnpackToSrc});
+                gen1.unpack_modes.insert({name, mode});
             }
         };
         // Each DFB registers under the format it was declared with. The sum accumulators
         // follow acc_cb_data_format, the bulk buffers follow im_cb_data_format, and the two
         // differ for a non-fp32 input.
-        add_unpack(IN0, in0_cb_data_format);
-        add_unpack(MAX_SCALER, max_scaler_cb_data_format);
-        add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
-        add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
+        add_unpack(IN0, in0_cb_data_format, fp32_data_unpack_mode);
+        add_unpack(MAX_SCALER, max_scaler_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
+        add_unpack(SUM_SCALER, sum_scaler_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
+        add_unpack(MASK_PADDED, tt::DataFormat::Float16_b, tt::tt_metal::UnpackMode::UnpackToSrc);
+        add_unpack(EXPS, im_cb_data_format, fp32_data_unpack_mode);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, fp32_data_unpack_mode);
         if (has_mask) {
-            add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
-            add_unpack(FUSED_ATTN, mask_cb_data_format);
-            add_unpack(SCALE_MASK, im_cb_data_format);
+            add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b, tt::tt_metal::UnpackMode::UnpackToSrc);
+            add_unpack(FUSED_ATTN, mask_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
+            add_unpack(SCALE_MASK, im_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
         }
         if (attributes.numeric_stable) {
-            add_unpack(MAX, im_cb_data_format);
+            add_unpack(MAX, im_cb_data_format, fp32_data_unpack_mode);
         }
         if (alloc_cb_x) {
-            add_unpack(X, im_cb_data_format);
+            add_unpack(X, im_cb_data_format, fp32_data_unpack_mode);
         }
         if (use_large_kernel) {
-            add_unpack(PREV_REDUCE, acc_cb_data_format);
-            add_unpack(PREV_MAX, im_cb_data_format);
-            add_unpack(RECIP, acc_cb_data_format);
+            add_unpack(PREV_REDUCE, acc_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
+            add_unpack(PREV_MAX, im_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
+            add_unpack(RECIP, acc_cb_data_format, tt::tt_metal::UnpackMode::UnpackToSrc);
         }
     }
 
     KernelSpec::CompileTimeArgs compute_cta;
     if (!use_large_kernel) {
-        // The small compute drains the pad the reader pushed to in0, so both agree on the capacity.
-        compute_cta.insert({"in0_t", in0_t});
+        // The small compute drains/pushes the exact slot realignment pads matching reader/writer.
+        compute_cta.insert({"in0_pad", in0_pad});
+        compute_cta.insert({"out0_pad", out0_pad});
     }
 
     KernelSpec compute{
@@ -563,12 +626,59 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         tensor_parameters.push_back(TensorParameter{.unique_id = MASK, .spec = tensor_args.mask.value().tensor_spec()});
     }
 
+    // Balance DRAM read/write traffic across NOC_0 and NOC_1 on 1xx multi-core DRAM ops by swapping
+    // reader/writer NOC assignments on the rightmost quarter of the grid (each core keeps dedicated NOCs).
+    const bool dram_io = (input_tensor.buffer()->buffer_type() == BufferType::DRAM) ||
+                         (output_tensor.buffer()->buffer_type() == BufferType::DRAM);
+    const bool enable_dual_noc =
+        !has_mask && dram_io && (device->arch() != tt::ARCH::QUASAR) && (grid_size.x >= 4) && (num_cores >= 4);
+    const std::uint32_t alt_noc_x_start = (3 * grid_size.x) / 4;
+    auto use_alt_noc = [&](const CoreCoord& c) -> bool { return c.x >= alt_noc_x_start; };
+
+    const KernelSpecName READER_ALT{"reader_alt"};
+    const KernelSpecName WRITER_ALT{"writer_alt"};
+
+    std::vector<CoreRange> noc0_ranges;
+    std::vector<CoreRange> noc1_ranges;
+    if (enable_dual_noc) {
+        for (std::uint32_t i = 0; i < num_cores; ++i) {
+            CoreCoord core = {i % grid_size.x, i / grid_size.x};
+            if (use_alt_noc(core)) {
+                noc1_ranges.emplace_back(core, core);
+            } else {
+                noc0_ranges.emplace_back(core, core);
+            }
+        }
+    }
+    const bool split_active = enable_dual_noc && !noc0_ranges.empty() && !noc1_ranges.empty();
+
+    Group<KernelSpec> kernels = {reader, writer, compute};
     Group<WorkUnitSpec> work_units;
-    work_units.push_back(WorkUnitSpec{.name = "wu", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
+    if (split_active) {
+        KernelSpec reader_alt = reader;
+        reader_alt.unique_id = READER_ALT;
+        KernelSpec writer_alt = writer;
+        writer_alt.unique_id = WRITER_ALT;
+        auto& reader_alt_dm = std::get<DataMovementHardwareConfig>(reader_alt.hw_config);
+        auto& writer_alt_dm = std::get<DataMovementHardwareConfig>(writer_alt.hw_config);
+        if (reader_alt_dm.config_1xx.has_value() && writer_alt_dm.config_1xx.has_value()) {
+            std::swap(reader_alt_dm.config_1xx->noc, writer_alt_dm.config_1xx->noc);
+        }
+        kernels.push_back(std::move(reader_alt));
+        kernels.push_back(std::move(writer_alt));
+        CoreRangeSet cores_noc0 = CoreRangeSet(noc0_ranges).merge_ranges();
+        CoreRangeSet cores_noc1 = CoreRangeSet(noc1_ranges).merge_ranges();
+        work_units.push_back(
+            WorkUnitSpec{.name = "wu_noc0", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = cores_noc0});
+        work_units.push_back(
+            WorkUnitSpec{.name = "wu_noc1", .kernels = {READER_ALT, WRITER_ALT, COMPUTE}, .target_nodes = cores_noc1});
+    } else {
+        work_units.push_back(WorkUnitSpec{.name = "wu", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
+    }
 
     ProgramSpec spec{
         .name = "softmax_attention_optimized",
-        .kernels = {reader, writer, compute},
+        .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
@@ -578,6 +688,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     ProgramRunArgs run_args;
     KernelRunArgs reader_ra{.kernel = READER};
     KernelRunArgs writer_ra{.kernel = WRITER};
+    KernelRunArgs reader_alt_ra{.kernel = READER_ALT};
+    KernelRunArgs writer_alt_ra{.kernel = WRITER_ALT};
     KernelRunArgs compute_ra{.kernel = COMPUTE};
 
     const std::uint32_t scale_value = std::bit_cast<std::uint32_t>(attributes.scale.value_or(1.0f));
@@ -600,25 +712,29 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         std::uint32_t mask_offset = curr_row / Ht * mask_Ht * Wt;  // causal mask batch offset
         std::uint32_t mask_id = attributes.is_causal_mask ? ((mask_curr_ht * Wt) + mask_offset) : (curr_row / Ht * Wt);
 
+        const bool is_alt = split_active && use_alt_noc(core);
+        auto& target_reader_ra = is_alt ? reader_alt_ra : reader_ra;
+        auto& target_writer_ra = is_alt ? writer_alt_ra : writer_ra;
+
         AddRuntimeArgsForNode(
-            reader_ra.runtime_arg_values,
+            target_reader_ra.runtime_arg_values,
             core,
             {{"blk", block_size}, {"num_rows", num_tile_rows_per_core}, {"tile_offset", tile_offset}, {"Wt", Wt}});
         if (has_mask) {
             AddRuntimeArgsForNode(
-                reader_ra.runtime_arg_values,
+                target_reader_ra.runtime_arg_values,
                 core,
                 {{"pre_scale", scale_value}, {"Ht", Ht}, {"start_ht", curr_ht}, {"start_mask_id", mask_id}});
             if (attributes.is_causal_mask) {
                 AddRuntimeArgsForNode(
-                    reader_ra.runtime_arg_values,
+                    target_reader_ra.runtime_arg_values,
                     core,
                     {{"mask_start_ht", mask_curr_ht}, {"mask_offset", mask_offset}});
             }
         }
 
         AddRuntimeArgsForNode(
-            writer_ra.runtime_arg_values,
+            target_writer_ra.runtime_arg_values,
             core,
             {{"num_tiles", num_tile_rows_per_core * Wt},
              {"tile_offset", tile_offset},
@@ -649,7 +765,16 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         curr_row += num_tile_rows_per_core;
     }
 
-    run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra), std::move(compute_ra)};
+    if (split_active) {
+        run_args.kernel_run_args = {
+            std::move(reader_ra),
+            std::move(writer_ra),
+            std::move(reader_alt_ra),
+            std::move(writer_alt_ra),
+            std::move(compute_ra)};
+    } else {
+        run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra), std::move(compute_ra)};
+    }
     run_args.tensor_args.emplace(SRC, input_tensor.mesh_tensor());
     run_args.tensor_args.emplace(DST, output_tensor.mesh_tensor());
     if (has_mask) {

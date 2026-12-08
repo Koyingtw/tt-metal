@@ -1634,3 +1634,49 @@ def test_sharded_softmax_supported_geometry(device, case):
     expected, run = _sharded_softmax_case(device, case)
     actual = ttnn.to_torch(run()).float()
     assert torch.allclose(actual, expected.float(), atol=2e-2), f"max error {(actual - expected).abs().max()}"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 1, 32, 17),
+        (1, 1, 32, 32),
+        (1, 2, 32, 50),
+        (1, 2, 64, 96),
+        (1, 4, 64, 128),
+        (1, 8, 128, 512),
+        (1, 2, 32, 1024),
+    ],
+)
+@pytest.mark.parametrize("pattern", ["randn_wide", "closely_spaced"])
+def test_softmax_float32_exact_sfpu_accuracy(device, shape, pattern):
+    """Verify the exact-FP32 SFPU softmax path preserves full IEEE-754 FP32 precision
+    without TF32/BF16 FPU truncation across tile-aligned and non-tile-aligned widths."""
+    torch.manual_seed(0)
+    if pattern == "randn_wide":
+        torch_input = torch.randn(shape, dtype=torch.float32) * 5.0
+    else:
+        # Large constant offset + fine FP32 variations exposes TF32/BF16 truncation immediately
+        torch_input = 100.0 + torch.randn(shape, dtype=torch.float32) * 1e-2
+
+    expected = F.softmax(torch_input.double(), dim=-1).float()
+
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_output = ttnn.softmax(
+        ttnn_input,
+        dim=-1,
+        compute_kernel_config=compute_config,
+        numeric_stable=True,
+    )
+    actual = ttnn.to_torch(ttnn_output).float()
+
+    rel_l2 = torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())
+    max_abs = (actual - expected).abs().max().item()
+    assert rel_l2 < 1e-6, f"shape={shape} pattern={pattern}: rel_l2={rel_l2:.3e} >= 1e-6 (max_abs={max_abs:.3e})"
+    assert max_abs < 1e-6, f"shape={shape} pattern={pattern}: max_abs={max_abs:.3e} >= 1e-6 (rel_l2={rel_l2:.3e})"

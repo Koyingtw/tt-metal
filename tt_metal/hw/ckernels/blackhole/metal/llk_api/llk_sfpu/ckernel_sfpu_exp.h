@@ -577,55 +577,174 @@ inline void _sfpu_exp_fp32_load_imm32_() {
  * new to the fp32 DEST path: the sfpi form this replaces (still the Wormhole fp32 path) loads every constant
  * as an immediate, so an exp_init, other init, exp sequence that was correct with it is not correct here.
  */
+template <bool SCALE_EN>
+inline void _sfpu_exp_fp32_accurate_head_(const std::uint32_t exp_base_scale_factor) {
+    // LREG1 = a; LREG3 = j = a / ln2; LREG0 = r0
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+    if constexpr (SCALE_EN) {
+        TT_SFPMULI(exp_base_scale_factor, p_sfpu::LREG1, 0);
+    }
+    TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
+    // LREG3 = sm = round(j) as a sign-magnitude int16; LREG2 = j = float(sm)
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_NEAREST,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG3,
+        p_sfpu::LREG3,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+    TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    // LREG1 = f = a - j ln2, two parts
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+    // LREG0 = r = (((r0 f + c1) f + c2) f + c3) f + c4;
+    // LREG3 = i = two's complement of sm, in the chain's shadow
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
+    // INT32_TO_SM32 is its own inverse on sign-magnitude values, so on sm it gives the two's complement the
+    // sfpi form builds with abs and copysgn. Exact because FP32_TO_SMAG16 never produces SM -0, the one input
+    // where the two would differ.
+    TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+    // LREG0 = y = r f + 1; LREG1 = r = y f + 1; y *= inf
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+    TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
+}
+
+// 2-vector interleaved reduction head for _sfpu_exp_fp32_accurate_tti_: processes two adjacent
+// SFPU vectors (dest+0 in LREG0..3 and dest+2 in LREG4..7) in lockstep so every 2-cycle SFPMUL,
+// SFP_STOCH_RND, SFPCAST, and SFPMAD latency is hidden by the paired vector with zero RAW stalls.
+// Exact same instructions, operand order, and rounding as the single-vector path (bit-identical).
+template <bool SCALE_EN>
+inline void _sfpu_exp_fp32_accurate_pair_head_(const std::uint32_t exp_base_scale_factor) {
+    // Load pair: LREG1 = a_A (dest+0), LREG5 = a_B (dest+2)
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+    if constexpr (SCALE_EN) {
+        TT_SFPMULI(exp_base_scale_factor, p_sfpu::LREG1, 0);
+        TT_SFPMULI(exp_base_scale_factor, p_sfpu::LREG5, 0);
+    }
+    // j = a / ln2
+    TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
+    // sm = round(j) as sign-magnitude int16
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_NEAREST,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG3,
+        p_sfpu::LREG3,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_NEAREST,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG7,
+        p_sfpu::LREG7,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
+    // j = float(sm)
+    TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    TTI_SFPCAST(p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    // f = a - j ln2, two parts
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+    TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG13, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+    TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG14, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+    // r = r0
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
+}
+
 template <bool SCALE_EN, int ITERATIONS>
 inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
+    // 2-vector interleaved path for even ITERATIONS (always 8 or 32 in TTNN): hides all 2-cycle
+    // SFPMUL/SFPCAST/SFPMAD RAW hazards across the paired vectors, and avoids reloading LREG4..7
+    // per face. Uses replay slots [0, 14) pre-recorded by exp_init when !SCALE_EN.
+    if constexpr ((ITERATIONS % 2) == 0 && !SCALE_EN) {
+        constexpr std::uint32_t PAIR_HEAD_LEN = 14;
+        static_assert(
+            PAIR_HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
+
+        auto emit_tail = [] {
+            // Tail for vector A (LREG0..3): store dest+0 and advance dest += 2 via ADDR_MOD_6
+            TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPEXEXP_MOD1_NODEBIAS);
+            TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+            TTI_SFPIADD(
+                0xF01 /* -255 */, p_sfpu::LREG2, p_sfpu::LREG3, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+            TTI_SFPMOV(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+            TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+            TTI_SFPIADD(
+                0xFFF /* -1 */, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+            TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+            TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+
+            // Tail for vector B (LREG4..7): dest already points to dest+2; store and advance dest += 2
+            TTI_SFPEXEXP(0, p_sfpu::LREG5, p_sfpu::LREG6, sfpi::SFPEXEXP_MOD1_NODEBIAS);
+            TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+            TTI_SFPIADD(
+                0xF01 /* -255 */, p_sfpu::LREG6, p_sfpu::LREG7, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+            TTI_SFPMOV(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFPSETEXP(0, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+            TTI_SFPIADD(
+                0xFFF /* -1 */, p_sfpu::LREG6, p_sfpu::LREG6, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+            TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+            TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+            TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        };
+
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            TTI_REPLAY(0, PAIR_HEAD_LEN, 0, 0);
+            // Horner chain: share each coefficient in LREG2/LREG6 across both vectors (zero MAD stalls)
+            _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG2, Converter::as_uint(EXP_FP32_P1)>();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG4, 0);
+
+            _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG6, Converter::as_uint(EXP_FP32_C2)>();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+
+            _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG2, Converter::as_uint(EXP_FP32_C3)>();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG4, 0);
+
+            _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG6, Converter::as_uint(EXP_FP32_C4)>();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+
+            // Convert sm -> two's complement i while final MADs are issued
+            TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+            TTI_SFPCAST(p_sfpu::LREG7, p_sfpu::LREG7, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
+
+            // y = r*f + 1; r = y*f + 1; y *= inf
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG4, 0);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG5, 0);
+            TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
+            TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG4, 0);
+
+            emit_tail();
+        }
+        return;
+    }
+
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG4, Converter::as_uint(EXP_FP32_P1)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG5, Converter::as_uint(EXP_FP32_C2)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG6, Converter::as_uint(EXP_FP32_C3)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG7, Converter::as_uint(EXP_FP32_C4)>();
 
-    // Instructions the head emits; MUST match the lambda exactly (load_replay_buf does not check the count, and a
-    // mismatch misaligns every replay):
+    // Instructions the head emits; MUST match _sfpu_exp_fp32_accurate_head_ exactly (load_replay_buf does not
+    // check the count, and a mismatch misaligns every replay):
     //   SFPLOAD, [SFPMULI scale], SFPMUL, SFPLOADI r0, SFP_STOCH_RND, SFPCAST,
     //   2 SFPMAD (f), 4 SFPMAD (Horner), SFPCAST, 2 SFPMAD (y, r), SFPMULI inf      = 15 + SCALE_EN
     constexpr std::uint32_t HEAD_LEN = 15 + (SCALE_EN ? 1 : 0);
     static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
 
-    auto head = [exp_base_scale_factor] {
-        // LREG1 = a; LREG3 = j = a / ln2; LREG0 = r0
-        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        if constexpr (SCALE_EN) {
-            TT_SFPMULI(exp_base_scale_factor, p_sfpu::LREG1, 0);
-        }
-        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
-        // LREG3 = sm = round(j) as a sign-magnitude int16; LREG2 = j = float(sm)
-        TTI_SFP_STOCH_RND(
-            sfpi::SFPSTOCHRND_RND_NEAREST,
-            0,
-            p_sfpu::LCONST_0,
-            p_sfpu::LREG3,
-            p_sfpu::LREG3,
-            sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);
-        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        // LREG1 = f = a - j ln2, two parts
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG1, 0);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG1, p_sfpu::LREG1, 0);
-        // LREG0 = r = (((r0 f + c1) f + c2) f + c3) f + c4;
-        // LREG3 = i = two's complement of sm, in the chain's shadow
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-        // INT32_TO_SM32 is its own inverse on sign-magnitude values, so on sm it gives the two's complement the
-        // sfpi form builds with abs and copysgn. Exact because FP32_TO_SMAG16 never produces SM -0, the one input
-        // where the two would differ.
-        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_INT32_TO_SM32);
-        // LREG0 = y = r f + 1; LREG1 = r = y f + 1; y *= inf
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
-    };
     auto tail = [] {
         // LREG2 = e = biased exponent of r + i; lanes with e < 255: y = setexp(r, e); lanes with e < 1: y = 0
         TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPEXEXP_MOD1_NODEBIAS);
@@ -641,9 +760,9 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     };
 
-    // The first vector records the head while executing it; load_replay_buf brackets the record with
-    // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined.
-    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, head);
+    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [exp_base_scale_factor] {
+        _sfpu_exp_fp32_accurate_head_<SCALE_EN>(exp_base_scale_factor);
+    });
     tail();
 #pragma GCC unroll 8
     for (int d = 1; d < ITERATIONS; d++) {
@@ -1276,6 +1395,9 @@ void exp_init() {
                 p_sfpu::LREG13, Converter::hi16(EXP_FP32_NEG_LN2_HI), Converter::lo16(EXP_FP32_NEG_LN2_HI));
             _sfpu_load_config32_(
                 p_sfpu::LREG14, Converter::hi16(EXP_FP32_NEG_LN2_LO), Converter::lo16(EXP_FP32_NEG_LN2_LO));
+            // Pre-record the 14-instruction scale-free 2-vector pair head into SFPU replay slots [0, 14) once per init.
+            load_replay_buf<NoExec>(
+                0 /*start*/, 14 /*PAIR_HEAD_LEN*/, [] { _sfpu_exp_fp32_accurate_pair_head_<false>(0); });
 #endif
         }
     }
