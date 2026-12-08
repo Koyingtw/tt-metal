@@ -8,7 +8,6 @@
 // query's own block to +inf, scatter (forced-local block / sparse_local_block).
 
 #include "indexer_score_runtime_args.hpp"
-#include "indexer_schedule.hpp"
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -19,20 +18,16 @@
 #include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
 #include "indexer_score_metadata.hpp"
 
-constexpr bool fused_ring_enabled = get_compile_time_arg_val(num_common_ct_args) != 0;
-constexpr uint32_t page_bytes = get_compile_time_arg_val(num_common_ct_args + 1);  // row-major page = T*2 bytes
-constexpr bool shard_block_cyclic = get_compile_time_arg_val(num_common_ct_args + 2) != 0;
-constexpr uint32_t shard_chunk_local = get_compile_time_arg_val(num_common_ct_args + 3);
-constexpr uint32_t shard_key_stripes = get_compile_time_arg_val(num_common_ct_args + 4);
-constexpr uint32_t shard_physical_sp = get_compile_time_arg_val(num_common_ct_args + 5);
-// Trace-safe metadata flag, appended after out's accessor args by both factories (0 on the classic path).
-// The writer needs nothing else: kv_len is pinned to the compile-time full width on that path.
-// out's accessor sits after the shard block; #55617 inserted shard_key_stripes there, so the probe
-// moves from +5 to +6. It must track that block's width or the metadata flag reads an accessor word.
-constexpr auto writer_out_args_probe = TensorAccessorArgs<num_common_ct_args + 6>();
-constexpr uint32_t metadata_args_base = writer_out_args_probe.next_compile_time_args_offset();
-constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(metadata_args_base) != 0;
-constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(metadata_args_base + 1);
+constexpr uint32_t page_bytes = get_named_compile_time_arg_val("out_page_bytes");  // row-major page = one output row
+// Shard-major physical -> logical output mapping (fused ring only).
+constexpr bool shard_block_cyclic = fused_ring_enabled && get_named_compile_time_arg_val("block_cyclic") != 0;
+constexpr uint32_t shard_chunk_local = get_named_compile_time_arg_val("block_cyclic_run");
+constexpr uint32_t shard_key_stripes = get_named_compile_time_arg_val("key_stripes");
+constexpr uint32_t shard_physical_sp = get_named_compile_time_arg_val("physical_sp");
+// Trace-safe metadata: the reader publishes the derived bounds to cb_meta_writer.
+constexpr bool chunk_start_from_metadata = get_named_compile_time_arg_val("metadata_mode") != 0;
+constexpr uint32_t cb_meta_writer = get_named_compile_time_arg_val("cb_meta_writer");
+constexpr auto out_args = TensorAccessorArgs<num_common_ct_args>();
 
 constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  // one bf16 tile row
 
@@ -41,7 +36,7 @@ constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  /
 // has landed in DRAM at the end of the op, the kernel ends with a fence: one non-posted write per DRAM bank (the first
 // NUM_DRAM_BANKS rows of the last strip, consecutive interleaved pages, rewritten with their own first word), whose
 // acks cover every earlier posted write to that bank.
-constexpr bool posted_out = decltype(writer_out_args_probe)::is_dram;
+constexpr bool posted_out = decltype(out_args)::is_dram;
 constexpr NocOptions out_opts = posted_out ? NocOptions::POSTED : NocOptions::DEFAULT;
 static_assert(!posted_out || NUM_DRAM_BANKS <= tt::constants::TILE_HEIGHT, "fence must reach every DRAM bank");
 uint32_t fence_page0, fence_offset, fence_bytes, fence_words[NUM_DRAM_BANKS];  // no initializers allowed
@@ -242,19 +237,8 @@ inline void write_pooled_strip(
 
 void kernel_main() {
     fence_bytes = 0;
-    constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
-    constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
-    constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
-    constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
-    constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t out_addr = get_common_arg_val<uint32_t>(indexer_common::writer::Output);
-    // Banded schedule (matches reader/compute): group-phase x band rectangle.
-    const uint32_t core_id = get_arg_val<uint32_t>(0);
-    constexpr uint32_t group_stride = schedule_group_rows;
-    constexpr uint32_t num_groups = schedule_groups;
-    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
+    const auto schedule = core_schedule();
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -292,7 +276,6 @@ void kernel_main() {
     const uint32_t straddle_q_keys = straddle_q_tiles * tt::constants::TILE_WIDTH;
     const uint32_t straddle_jump_keys = straddle_jump_tiles_rt * tt::constants::TILE_WIDTH;
 
-    constexpr auto out_args = TensorAccessorArgs<num_common_ct_args + 6>();
     const auto out_acc = TensorAccessor(out_args, out_addr, page_bytes);
 
     Noc noc;
@@ -306,7 +289,7 @@ void kernel_main() {
     // num_out_groups * QC strips per cell in g-major order; drain them the same way.
     constexpr uint32_t sq_rows = q_len_tiles * tt::constants::TILE_HEIGHT;  // rows per plane (Sq)
 
-    for (uint32_t phase = 0; phase < num_groups; ++phase) {
+    for (uint32_t phase = 0; phase < group_phases; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
             for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
         const uint32_t group = row_group0 + phase * group_stride;

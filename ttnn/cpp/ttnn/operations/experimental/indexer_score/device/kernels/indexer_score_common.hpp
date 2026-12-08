@@ -9,6 +9,7 @@
 
 #include <cstdint>
 
+#include "indexer_schedule.hpp"
 #include "indexer_score_cb.hpp"          // shared host/device CB-index argument layout (CbArg)
 #include "indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
@@ -58,6 +59,29 @@ constexpr uint32_t num_mask_tiles = key_compression_ratio + 1;
 constexpr bool apply_relu = get_named_compile_time_arg_val("apply_relu") != 0;
 // k columns per matmul DEST pass (host: largest divisor of KC <= 8, the half-sync bf16 DEST capacity).
 constexpr uint32_t k_cols_per_pass = get_named_compile_time_arg_val("k_cols_per_pass");
+
+// Fused ring: K starts follow the ring's arrival order (runtime args) instead of the contiguous band split.
+constexpr bool fused_ring_enabled = get_named_compile_time_arg_val("fused_ring") != 0;
+
+// Banded schedule: each core owns a (group-phase x band) rectangle. Its groups stream in group_phases phases
+// (group = row_group + phase * group_stride); each phase walks band_count k-bands, one QC x KC unit each.
+constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
+constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
+constexpr uint32_t group_phases = get_named_compile_time_arg_val("schedule_groups");
+constexpr uint32_t group_stride = get_named_compile_time_arg_val("schedule_group_rows");
+
+/** This core's schedule, from its identity (runtime arg 0). */
+inline indexer_schedule::CoreSchedule core_schedule() {
+    return indexer_schedule::for_core<fused_ring_enabled>(
+        get_arg_val<uint32_t>(0),
+        group_stride,
+        {get_named_compile_time_arg_val("schedule_ring_size"),
+         get_named_compile_time_arg_val("schedule_units"),
+         0,
+         0,
+         schedule_blocks,
+         schedule_cols});
+}
 
 // Derived tile counts for the per-unit circular-buffer blocks.
 constexpr uint32_t q_group_tiles = num_heads * q_tiles_per_unit * head_dim_tiles;  // [QC][Hi][Dt]
