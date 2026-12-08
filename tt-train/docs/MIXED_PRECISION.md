@@ -219,13 +219,12 @@ a tied embedding and LM head.
   gathers it back to full size, an fp32 all-gather, twice the bytes of a bf16 one, and the new gradient is added at
   that size. Adding the new mean into the stored shard instead, as PyTorch's FSDP2 does, would drop that gather; it is
   left to the FSDP gradient accumulation work in #56901.
-- **One rounding before the step.** Fused `AdamW` reads an fp32 gradient as it is. The other consumers that take bf16
-  gradients install a bf16 copy first with `core::cast_fp32_gradients_to_bf16()`, which frees the fp32 gradient:
-  `SGD`, `SGDComposite`, `MorehAdamW`, `AdamWComposite` and `MuonComposite` at the start of their step,
-  `clip_grad_norm()`, and `RemoteOptimizer` before it sends. With clipping on, fused `AdamW` therefore gets the clipped
-  bf16 gradient; a clip op that reads and scales fp32 gradients in place (#64517) would keep them in fp32 at about the
-  same bytes. A Python optimizer registered with `ttml.optimizers.register_optimizer()` gets the gradients as stored;
-  one whose math takes bf16 calls `ttml.core.cast_fp32_gradients_to_bf16(parameters)` first.
+- **One rounding before the step.** Fused `AdamW` reads an fp32 gradient as it is, also after `clip_grad_norm()`,
+  which scales fp32 gradients in place in fp32. The other consumers that take bf16 gradients install a bf16 copy first
+  with `core::cast_fp32_gradients_to_bf16()`, which frees the fp32 gradient: `SGD`, `SGDComposite`, `MorehAdamW`,
+  `AdamWComposite` and `MuonComposite` at the start of their step, and `RemoteOptimizer` before it sends. A Python
+  optimizer registered with `ttml.optimizers.register_optimizer()` gets the gradients as stored; one whose math takes
+  bf16 calls `ttml.core.cast_fp32_gradients_to_bf16(parameters)` first.
 - **Memory.** An fp32 gradient takes 2 bytes per parameter more than a bf16 one while gradients are held. With fp32
   master weights and fused `AdamW` that is 18 instead of 16 bytes per parameter (4 for the master, 2 for its bf16
   view, 8 for the moments, 4 for the gradient); with bf16 parameters, 10 instead of 8.
