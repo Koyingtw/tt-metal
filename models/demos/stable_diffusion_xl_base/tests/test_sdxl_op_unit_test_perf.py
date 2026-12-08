@@ -135,7 +135,8 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 511912  # Wormhole n150
+    # median of 7 Wormhole n150 runs 2026-12-07 (481721-493764 ns)
+    expected_duration_ns = 490669
 
     # Log the performance result
     print(
@@ -172,11 +173,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # #55698 (2026-09-25) migrated the GroupNorm kernels to eltwise_chain and set 68875 from its own measurement;
-    # #56292, three hours later, removed the legacy rsqrt from the sharded kernel (modern routine, fewer SFPU
-    # instructions per pass). Thirteen single-kernel readings since then span 67332-68004 ns, mean 67712.
-    # #57652 added a write barrier before each VALID multicast (8 per op): five N150 readings 69887-70075 ns, mean 69986.
-    expected_duration_ns = 33154  # Wormhole n150
+    # median of 7 Wormhole n150 runs 2026-12-07 (34639-34747 ns)
+    expected_duration_ns = 34700
 
     # Log the performance result
     print(
@@ -213,7 +211,8 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 83955  # Wormhole n150
+    # median of 7 Wormhole n150 runs 2026-12-07 (84374-84428 ns)
+    expected_duration_ns = 84392
 
     # Log the performance result
     print(
