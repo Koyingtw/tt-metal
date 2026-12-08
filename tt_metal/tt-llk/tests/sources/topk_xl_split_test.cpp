@@ -303,6 +303,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
         ckernel::_llk_math_topk_xl_copy_init_(math_format);
+#ifdef TOPK_XL_SPLIT_REMAP
+        _llk_math_reconfig_remap_(true);
+#endif
         topk_xl_split::init_tokens();
         topk_xl_scrub_dest();
         topk_xl_split::start_pack();
@@ -337,6 +340,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#ifdef TOPK_XL_SPLIT_REMAP
+                        _llk_math_reconfig_remap_(true);
+#endif
                     }
                 }
             }
@@ -345,6 +351,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     topk_xl_scrub_dest();
+#ifdef TOPK_XL_SPLIT_REMAP
+    _llk_math_reconfig_remap_(false);
+#endif
 }
 
 #endif // LLK_TRISC_MATH

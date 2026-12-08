@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The split-thread topk_xl chunk against the single-thread fused kernel: packed results match bit for bit."""
 
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass
+
 import pytest
 import torch
 from conftest import skip_for_quasar, skip_for_wormhole
@@ -20,6 +24,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     TILE_COUNT,
     TOPK_XL,
+    TemplateParameter,
 )
 from test_topk_xl import (
     ELEMENTS_PER_TILE,
@@ -116,7 +121,57 @@ CASE_IDS = [
 ]
 
 
-def _config(test_name, case, ascending=None, loop_factor=1):
+@dataclass
+class TOPK_XL_SPLIT_REMAP(TemplateParameter):
+    """Enable Blackhole DEST remap+swizzle in topk_xl_split_test.cpp (mirroring pack_untilize_dest_init)."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_SPLIT_REMAP 1"
+
+
+@contextmanager
+def _gathering_build():
+    """Run inside the harness's isolated gathering build tree (TT_METAL_ENABLE_GATHERING=1).
+
+    Blackhole's same-half SFPLOADMACRO-vs-MOVD2A race (#64475 / #65278) only closes when
+    hardware instruction gathering is left on (as tt-metal's JIT build does); this context
+    switches TestConfig into its dedicated ``<artefacts>/gathering`` tree for the regression
+    test and restores every cached path/flag on exit.
+    """
+    if TestConfig.gathering_build():
+        yield
+        return
+    prev_env = os.environ.get("TT_METAL_ENABLE_GATHERING")
+    prev_shared = TestConfig.SHARED_ARTEFACTS_AVAILABLE
+    prev_prof_shared = TestConfig.PROFILER_SHARED_ARTEFACTS_AVAILABLE
+    prev_dirs = TestConfig._BUILD_DIRS_CREATED
+    prev_perf_data_dir = TestConfig.PERF_DATA_DIR
+    prev_coverage_dir = TestConfig.COVERAGE_INFO_DIR
+    os.environ["TT_METAL_ENABLE_GATHERING"] = "1"
+    TestConfig.setup_paths(TestConfig.LLK_ROOT)
+    TestConfig.COVERAGE_INFO_DIR = prev_coverage_dir
+    TestConfig._BUILD_DIRS_CREATED = False
+    TestConfig.create_build_directories()
+    TestConfig.SHARED_ARTEFACTS_AVAILABLE = False
+    TestConfig.PROFILER_SHARED_ARTEFACTS_AVAILABLE = False
+    TestConfig.BRISC_ELF_LOADED = False
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("TT_METAL_ENABLE_GATHERING", None)
+        else:
+            os.environ["TT_METAL_ENABLE_GATHERING"] = prev_env
+        TestConfig.setup_paths(TestConfig.LLK_ROOT)
+        TestConfig.PERF_DATA_DIR = prev_perf_data_dir
+        TestConfig.COVERAGE_INFO_DIR = prev_coverage_dir
+        TestConfig._BUILD_DIRS_CREATED = prev_dirs
+        TestConfig.SHARED_ARTEFACTS_AVAILABLE = prev_shared
+        TestConfig.PROFILER_SHARED_ARTEFACTS_AVAILABLE = prev_prof_shared
+        TestConfig.BRISC_ELF_LOADED = False
+
+
+def _config(test_name, case, ascending=None, loop_factor=1, remap=False):
     K, num_chunks, tail, num_rows, mode, fp32, seg_base, case_ascending, first_chunk = (
         case
     )
@@ -125,26 +180,29 @@ def _config(test_name, case, ascending=None, loop_factor=1):
     tiles_per_seq = (K + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
     src_A, rows = _build_input(K, num_chunks, tail, num_rows, mode, fp32)
     src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[formats.input_format])
+    templates = [
+        DEST_SYNC(DestSync.Full),
+        TOPK_XL(
+            k=K,
+            num_chunks=num_chunks,
+            tail_elements=tail,
+            num_rows=num_rows,
+            fused_e2e=True,
+            seg_base=seg_base,
+            first_chunk=first_chunk,
+            sort_direction=(
+                TopKSortDirection.Ascending
+                if ascending
+                else TopKSortDirection.Descending
+            ),
+        ),
+    ]
+    if remap:
+        templates.append(TOPK_XL_SPLIT_REMAP())
     config_kwargs = dict(
         test_name=test_name,
         formats=formats,
-        templates=[
-            DEST_SYNC(DestSync.Full),
-            TOPK_XL(
-                k=K,
-                num_chunks=num_chunks,
-                tail_elements=tail,
-                num_rows=num_rows,
-                fused_e2e=True,
-                seg_base=seg_base,
-                first_chunk=first_chunk,
-                sort_direction=(
-                    TopKSortDirection.Ascending
-                    if ascending
-                    else TopKSortDirection.Descending
-                ),
-            ),
-        ],
+        templates=templates,
         runtimes=[
             LOOP_FACTOR(loop_factor),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
@@ -173,10 +231,11 @@ def test_topk_xl_split(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    remap=False,
 ):
     K, _, _, _, mode, _, seg_base, ascending, first_chunk = case
     split_kwargs, rows, formats = _config(
-        "sources/topk_xl_split_test.cpp", case, loop_factor=loop_factor
+        "sources/topk_xl_split_test.cpp", case, loop_factor=loop_factor, remap=remap
     )
     if is_perf:
         execute_llk(
@@ -204,6 +263,7 @@ def test_topk_xl_split(
                     case,
                     ascending=False,
                     loop_factor=loop_factor,
+                    remap=remap,
                 )[0]
             )
         )
@@ -256,3 +316,28 @@ def test_topk_xl_split_pack_state_repeats():
         (512, 2, 512, 1, "positive", False, 0, False, 0),
         loop_factor=2,
     )
+
+
+# Regression coverage for #64475 / #65278: run with Blackhole DEST remap+swizzle
+# enabled at init and per row (mirroring pack_untilize_dest_init in the op) and with
+# instruction gathering left on (mirroring tt-metal's JIT build).
+# k512-chunks2-rows1-positive-asc deterministically reproduces the same-half race on
+# Blackhole if same_half serialisation is reverted; the multi-row cases cover per-row
+# remap re-enable and Half-B transpose addressing across K = 512, 1024 and 2048.
+REMAP_CASES = [
+    (512, 2, 512, 1, "positive", False, 0, True, 0),
+    (512, 2, 512, 2, "random", False, 0, False, 0),
+    (512, 4, 512, 2, "random", False, 0, False, 0),
+    (1024, 2, 1024, 2, "random", False, 0, False, 0),
+    (2048, 2, 2048, 2, "random", False, 0, False, 0),
+]
+REMAP_CASE_IDS = [
+    f"k{k}-chunks{c}-rows{r}-{m}{'-asc' if a else ''}"
+    for k, c, _, r, m, _, _, a, _ in REMAP_CASES
+]
+
+
+@pytest.mark.parametrize("case", REMAP_CASES, ids=REMAP_CASE_IDS)
+def test_topk_xl_split_remap(case):
+    with _gathering_build():
+        test_topk_xl_split(case, remap=True)
