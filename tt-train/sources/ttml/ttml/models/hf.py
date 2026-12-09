@@ -2,19 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export a ttml model as a HuggingFace model directory, for any model that can say which HF tensors each of its
-parameters holds.
+"""Load and export a ttml model as a HuggingFace model directory, for any model that can say which HF tensors each of
+its parameters holds.
 
 A model supplies a *layout*: ``{parameter name: HfTensors}``, the HF tensors one parameter holds as blocks of its rows
 (a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged. The layout is built from the model's
 config, so it serves a live model and a checkpoint alike. A model's loader owns its layout
-(``ttml.models.llama.hf_layout``); this module owns what is the same for every model: splitting a parameter into its
-HF tensors, the dtypes, the sharding of the weights into files as ``save_pretrained`` does it, and the config and
-tokenizer files copied alongside.
+(``ttml.models.llama.hf_layout``); this module owns what is the same for every model: reading ``.safetensors``
+directories (``HfCheckpoint``, ``assemble_hf_tensors``, ``load_hf``), splitting a parameter back into its HF tensors
+(``split_hf_tensors``), the dtypes, the sharding of the weights into files as ``save_pretrained`` does it, and the
+config and tokenizer files copied alongside.
 
-The parameters come in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
-without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf``), and
-a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
+The parameters move in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
+without vocab padding. So the same reader and writer handle a model trained with DP, FSDP or TP in-process
+(``load_hf``, ``export_hf``), and export a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
 """
 
 from __future__ import annotations
@@ -68,7 +69,9 @@ class HfTensor:
 
     @property
     def cols(self) -> int:
-        """The columns it fills in the parameter for a 2-D tensor."""
+        """The columns it fills in the parameter."""
+        if len(self.shape) != 2:
+            return self.shape[0]
         return self.shape[0] if self.transposed else self.shape[1]
 
     def to_block(self, value: np.ndarray) -> np.ndarray:
@@ -167,14 +170,22 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
 def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np.ndarray:
     """One parameter's canonical ``[rows, cols]`` array from the HF tensors it holds: the inverse of
     ``split_hf_tensors``. *values* maps each tensor's name to its value, which must have the tensor's shape."""
+    names = [tensor.name for tensor in held.tensors]
     blocks = []
     for tensor in held.tensors:
+        if tensor.name not in values:
+            raise RuntimeError(f"{tensor.name}: missing from values")
         value = np.asarray(values[tensor.name])
         if tuple(value.shape) != tuple(tensor.shape):
             raise RuntimeError(f"{tensor.name}: has shape {list(value.shape)}; the model implies {list(tensor.shape)}")
         blocks.append(tensor.to_block(value))
     if held.transform is not None:
         blocks = held.transform(*blocks)
+    if len(blocks) != len(held.tensors):
+        raise RuntimeError(f"{names}: transform returned {len(blocks)} blocks, expected {len(held.tensors)}")
+    for tensor, block in zip(held.tensors, blocks, strict=True):
+        if block.shape != tensor.block_shape:
+            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
     if held.is_row_vector:
         return np.concatenate([block.reshape(-1) for block in blocks]).reshape(1, -1)
     return np.concatenate(blocks, axis=0)
@@ -270,13 +281,25 @@ def load_hf(
 
     Raises:
         FileNotFoundError: *directory* has no .safetensors files.
+        LayoutError: a fused parameter is TP-sharded without declaring ``fused_segments``.
+        ValueError: a parameter's stored dtype is unsupported, or a fused parameter's declared segments disagree with
+            *layout* (``check_fused_layout``).
         RuntimeError: *layout* maps a parameter the model lacks; the checkpoint lacks a tensor; a tensor is not
             stored as a float, or its shape is not the one the model's config implies.
     """
     import ttml
+    from ttml.distributed_checkpointing._canonical import _ASSIGN_DTYPES, from_canonical
+    from ttml.distributed_checkpointing._state_dict import (
+        MODEL_PREFIX,
+        NATIVE,
+        check_canonical_fusion,
+        collect_model,
+        reshard_fsdp_modules,
+    )
 
-    parameters = model.parameters()
-    if unknown := sorted(set(layout) - set(parameters)):
+    fsdp_states = reshard_fsdp_modules(model)
+    live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in collect_model(model) if lt.info.role == "param"}
+    if unknown := sorted(set(layout) - set(live)):
         raise RuntimeError(f"the layout maps parameters the model does not have: {unknown}")
     aliases = dict(aliases or {})
     with HfCheckpoint(directory, canonical_name) as checkpoint:
@@ -299,29 +322,54 @@ def load_hf(
                         f"{source(tensor.name)}: has shape {list(shape)}; the model's config implies {list(tensor.shape)}"
                     )
         for name, held in layout.items():
-            param = parameters[name]
-            shape = tuple(int(n) for n in ttml.Sharding.from_tensor(param).global_shape)
-            rows, cols = (shape[-2], shape[-1])
-            needed = 1 if held.is_row_vector else sum(t.rows for t in held.tensors)
-            width = sum(t.shape[0] for t in held.tensors) if held.is_row_vector else None
-            if needed > rows or (width is not None and width != cols):
-                raise RuntimeError(f"{name}: the checkpoint gives it {needed} rows, but it has {list(shape)}")
+            lt = live[name]
+            info = lt.info
+            dtype = lt.tensor.dtype()
+            if dtype not in _ASSIGN_DTYPES:
+                supported = ", ".join(sorted(str(d) for d in _ASSIGN_DTYPES))
+                raise ValueError(f"{name}: load_hf supports {supported} parameters, not {dtype}")
+            check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
+            check_fused_layout(name, held, info.transform, info.tp_split)
+            shape = tuple(int(n) for n in info.canonical_shape)
+            if len(shape) < 2 or any(dim != 1 for dim in shape[:-2]):
+                raise RuntimeError(f"{name}: expected leading unit dims and rank >= 2, got {list(shape)}")
+            rows, cols = shape[-2], shape[-1]
+            expected_rows, expected_cols = held.expected_2d_shape
+            if held.is_row_vector:
+                if (rows, cols) != (1, expected_cols):
+                    raise RuntimeError(
+                        f"{name}: checkpoint gives shape [1, {expected_cols}], but parameter has canonical shape {list(shape)}"
+                    )
+            elif expected_rows > rows or expected_cols != cols:
+                raise RuntimeError(
+                    f"{name}: checkpoint gives shape [{expected_rows}, {expected_cols}], "
+                    f"which does not fit canonical shape {list(shape)}"
+                )
 
+        for state in fsdp_states:
+            state._cached_shards.clear()
         used: set[str] = set()
         for name, held in layout.items():
             values = {tensor.name: checkpoint[source(tensor.name)] for tensor in held.tensors}
             used.update(source(tensor.name) for tensor in held.tensors)
             array = assemble_hf_tensors(values, held)
-            param = parameters[name]
-            sharding = ttml.Sharding.from_tensor(param)
-            shape = tuple(int(n) for n in sharding.global_shape)
-            if array.shape[0] < shape[-2]:
-                array = np.concatenate([array, np.zeros((shape[-2] - array.shape[0], array.shape[1]), array.dtype)])
-            ttml.autograd.assign_numpy(param, array.reshape(shape), mapper=sharding.derive_mapper())
+            lt = live[name]
+            param, info = lt.tensor, lt.info
+            canonical_shape = tuple(int(n) for n in info.canonical_shape)
+            if array.shape[0] < canonical_shape[-2]:
+                array = np.concatenate(
+                    [array, np.zeros((canonical_shape[-2] - array.shape[0], array.shape[1]), array.dtype)]
+                )
+            device = from_canonical(array.reshape(canonical_shape), info.transform, info.global_shape)
+            value = param.get_value(NATIVE)
+            ttml.autograd.assign_numpy(
+                param, device, layout=value.layout, mapper=ttml.Sharding.from_tensor(param).derive_mapper()
+            )
+            del values, array, device
         unused = tuple(sorted(checkpoint.names - used))
     return LoadResult(
         loaded=tuple(layout),
-        left_at_init=tuple(sorted(set(parameters) - set(layout))),
+        left_at_init=tuple(sorted(set(live) - set(layout))),
         unused=unused,
     )
 

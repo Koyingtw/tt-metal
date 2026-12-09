@@ -15,16 +15,20 @@ Both directions read the same table and the shared reader and writer in ``ttml.m
 
 from __future__ import annotations
 
-import re
-from typing import Dict, Iterable, Optional
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, Iterable
 
 import ml_dtypes
 import numpy as np
 
-from ttml.common.utils import unpermute_proj_rows
+from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
 
 from .. import WeightTyingType
 from ..hf import HfCheckpoint, HfTensor, HfTensors, LoadResult, export_hf, export_hf_from_checkpoint, load_hf
+
+if TYPE_CHECKING:
+    from . import Qwen3, Qwen3Config
 
 # ---------------------------------------------------------------------------
 # Weight-permutation helpers (module-private)
@@ -40,24 +44,6 @@ def _unpermute_norm_weights(w: np.ndarray) -> np.ndarray:
     return w.reshape(2, half).T.reshape(-1)
 
 
-def _repermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
-    if w.ndim == 1:
-        total = w.shape[0]
-        D = total // n_heads
-        wv = w.reshape(n_heads, D)
-        reals = wv[:, 0::2]
-        imags = wv[:, 1::2]
-        return np.concatenate([reals, imags], axis=1).reshape(total)
-    if w.ndim == 2:
-        rows, cols = w.shape
-        D = rows // n_heads
-        wv = w.reshape(n_heads, D, cols)
-        reals = wv[:, 0::2, :]
-        imags = wv[:, 1::2, :]
-        return np.concatenate([reals, imags], axis=1).reshape(rows, cols)
-    raise ValueError(f"Expected 1D or 2D tensor, got {w.ndim}D")
-
-
 def _repermute_norm_weights(w: np.ndarray) -> np.ndarray:
     head_dim = w.shape[0]
     if head_dim % 2 != 0:
@@ -66,59 +52,17 @@ def _repermute_norm_weights(w: np.ndarray) -> np.ndarray:
     return w.reshape(half, 2).T.reshape(-1)
 
 
-def _fuse_kv(k: np.ndarray, v: np.ndarray, num_kv_heads: int) -> np.ndarray:
-    """Build the fused ``kv_proj`` array from HF k_proj (K) and v_proj (V).
-
-    The ttml Qwen3 attention uses a single ``kv_proj`` of width ``2*kv_out`` whose
-    rows are ``[all-K ; all-V]`` (single-device; grouped_heads_creation splits the
-    last dim at its midpoint into K then V). K carries the RoPE row-permute (like
-    q_proj), so it is un-permuted here; V is left as-is. Weights are 2-D
-    ``[kv_out, hidden]`` and biases are 1-D ``[kv_out]``.
-    """
-    k = unpermute_proj_rows(k, num_kv_heads)
-    return np.concatenate([k, v], axis=0)
-
-
-def _split_kv(fused: np.ndarray, kv_out: int, num_kv_heads: int):
-    """Inverse of :func:`_fuse_kv`: fused ``kv_proj`` -> (HF k_proj, HF v_proj).
-
-    Takes the first ``kv_out`` rows as K and the next ``kv_out`` as V (tolerating
-    any TILE tail padding by using the config-derived ``kv_out`` rather than the
-    padded row count), then re-permutes K back to HF RoPE layout; V is untouched.
-    Returns ``(k_hf, v_hf)``.
-    """
-    k = fused[:kv_out]
-    v = fused[kv_out : 2 * kv_out]
-    k = _repermute_proj_rows(k, num_kv_heads)
-    return k, v
-
-
-# k_proj / v_proj weight & bias, capturing (layer, "k"|"v", "weight"|"bias").
-_KV_RE = re.compile(r"^model\.layers\.(\d+)\.self_attn\.(k|v)_proj\.(weight|bias)$")
-
-
-def _kv_match(hf_name: str):
-    """Return (layer_idx, which, kind) for a k_proj/v_proj tensor, else None.
-
-    ``which`` is "k" or "v"; ``kind`` is "weight" or "bias".
-    """
-    m = _KV_RE.match(hf_name)
-    if m is None:
-        return None
-    return int(m.group(1)), m.group(2), m.group(3)
-
-
 # ---------------------------------------------------------------------------
 # The HF <-> ttml table, used by load and export
 # ---------------------------------------------------------------------------
 
 
-def _hf_shapes(config) -> Dict[str, tuple]:
+def _hf_shapes(config: Qwen3Config) -> dict[str, tuple[int, ...]]:
     """Every tensor of an HF ``Qwen3ForCausalLM`` checkpoint built from *config*, as HF names and shapes it."""
     q_dim = config.num_attention_heads * config.head_dim
     kv_dim = config.num_key_value_heads * config.head_dim
     hidden, vocab = config.hidden_size, config.vocab_size
-    shapes: Dict[str, tuple] = {
+    shapes: dict[str, tuple[int, ...]] = {
         "model.embed_tokens.weight": (vocab, hidden),
         "lm_head.weight": (vocab, hidden),
         "model.norm.weight": (hidden,),
@@ -147,7 +91,11 @@ def _hf_shapes(config) -> Dict[str, tuple]:
 _TIED_NAMES = ("fc/weight", "tok_emb/weight")
 
 
-def hf_layout(config, parameter_names: Optional[Iterable[str]] = None, root: str = "Qwen3") -> Dict[str, HfTensors]:
+def hf_layout(
+    config: Qwen3Config,
+    parameter_names: Iterable[str] | None = None,
+    root: str = "Qwen3",
+) -> dict[str, HfTensors]:
     """Map each parameter of a ``Qwen3`` built from *config* to the HF tensors it holds.
 
     The one table load and export both read: q (and k) rows in TTML's RoPE order, QK-norm weights likewise, k and v
@@ -157,7 +105,7 @@ def hf_layout(config, parameter_names: Optional[Iterable[str]] = None, root: str
     """
     names = set(parameter_names) if parameter_names is not None else None
     if names:
-        root = next(iter(names)).split("/", 1)[0]
+        root = min(names).split("/", 1)[0]
     shapes = _hf_shapes(config)
     heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
 
@@ -168,13 +116,13 @@ def hf_layout(config, parameter_names: Optional[Iterable[str]] = None, root: str
         return [unpermute_proj_rows(q, heads)]
 
     def unrope_q(q):
-        return [_repermute_proj_rows(q, heads)]
+        return [permute_proj_rows(q, heads)]
 
     def rope_kv(k, v):
         return [unpermute_proj_rows(k, kv_heads), v]
 
     def unrope_kv(k, v):
-        return [_repermute_proj_rows(k, kv_heads), v]
+        return [permute_proj_rows(k, kv_heads), v]
 
     def rope_norm(w):
         return [_unpermute_norm_weights(w)]
@@ -182,7 +130,7 @@ def hf_layout(config, parameter_names: Optional[Iterable[str]] = None, root: str
     def unrope_norm(w):
         return [_repermute_norm_weights(w)]
 
-    layout: Dict[str, HfTensors] = {}
+    layout: dict[str, HfTensors] = {}
     if config.weight_tying == WeightTyingType.Enabled:
         tied = next(
             (f"{root}/{n}" for n in _TIED_NAMES if names and f"{root}/{n}" in names), f"{root}/{_TIED_NAMES[0]}"
@@ -214,9 +162,9 @@ def hf_layout(config, parameter_names: Optional[Iterable[str]] = None, root: str
     return layout
 
 
-def _check_attention_dims(directory, config) -> None:
-    """Fail with the likely fix when the config's heads and head_dim disagree with the checkpoint, before the
-    generic shape check reports only the mismatch."""
+def _check_checkpoint(directory: str | os.PathLike, config: Qwen3Config) -> None:
+    """Fail with actionable diagnostics when the checkpoint disagrees with *config* on attention dims or weight tying,
+    before the generic shape check reports only the mismatch."""
     with HfCheckpoint(directory) as checkpoint:
         for suffix, heads, what in (
             (".self_attn.q_proj.weight", config.num_attention_heads, "num_attention_heads"),
@@ -225,19 +173,40 @@ def _check_attention_dims(directory, config) -> None:
             name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
             if name is None:
                 continue
-            rows = checkpoint.shape(name)[0]
+            shape = checkpoint.shape(name)
+            if len(shape) != 2:
+                continue
+            rows = shape[0]
             if rows != heads * config.head_dim:
+                hint = (
+                    f"Likely fix: set head_dim={rows // heads} (or adjust {what}) so they multiply to {rows}."
+                    if heads > 0 and rows % heads == 0
+                    else f"Adjust {what} and head_dim so they multiply to {rows}."
+                )
                 raise RuntimeError(
                     f"Qwen3Config does not match the HF checkpoint: {name} has {rows} output rows, but config implies "
-                    f"{what} * head_dim = {heads} * {config.head_dim} = {heads * config.head_dim}. Likely fix: set "
-                    f"head_dim={rows // heads} (or adjust {what}) so they multiply to {rows}."
+                    f"{what} * head_dim = {heads} * {config.head_dim} = {heads * config.head_dim}. {hint}"
                 )
-        name = next((n for n in sorted(checkpoint.names) if n.endswith(".self_attn.q_norm.weight")), None)
-        if name is not None and checkpoint.shape(name)[0] != config.head_dim:
-            raise RuntimeError(
-                f"Qwen3Config does not match the HF checkpoint: {name} has shape {checkpoint.shape(name)}, but "
-                f"config.head_dim = {config.head_dim}. Set head_dim={checkpoint.shape(name)[0]}."
-            )
+        for suffix in (".self_attn.q_norm.weight", ".self_attn.k_norm.weight"):
+            name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
+            if name is None:
+                continue
+            shape = checkpoint.shape(name)
+            if len(shape) == 1 and shape[0] != config.head_dim:
+                raise RuntimeError(
+                    f"Qwen3Config does not match the HF checkpoint: {name} has shape {shape}, but "
+                    f"config.head_dim = {config.head_dim}. Set head_dim={shape[0]}."
+                )
+        if (
+            config.weight_tying == WeightTyingType.Enabled
+            and "lm_head.weight" in checkpoint.names
+            and "model.embed_tokens.weight" in checkpoint.names
+        ):
+            if not np.array_equal(checkpoint["lm_head.weight"], checkpoint["model.embed_tokens.weight"]):
+                raise RuntimeError(
+                    "the checkpoint ships an lm_head.weight that differs from model.embed_tokens.weight, which a "
+                    "weight-tied model has no parameter for; load it with weight_tying=Disabled."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +214,11 @@ def _check_attention_dims(directory, config) -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_from_safetensors(model, safetensors_path, config) -> LoadResult:
+def load_from_safetensors(
+    model: Qwen3,
+    safetensors_path: str | os.PathLike,
+    config: Qwen3Config,
+) -> LoadResult:
     """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model, through ``hf_layout``.
 
     Every check runs before any parameter is written: a missing tensor, or one whose shape is not what *config*
@@ -259,7 +232,7 @@ def load_from_safetensors(model, safetensors_path, config) -> LoadResult:
     parameters = model.parameters()
     if not parameters:
         raise RuntimeError("model has no parameters; cannot infer root prefix")
-    _check_attention_dims(safetensors_path, config)
+    _check_checkpoint(safetensors_path, config)
     result = load_hf(model, hf_layout(config, parameters), safetensors_path)
     if result.left_at_init or result.unused:
         print(result)
@@ -267,12 +240,12 @@ def load_from_safetensors(model, safetensors_path, config) -> LoadResult:
 
 
 def export_hf_model(
-    model,
-    config,
-    out_dir,
-    hf_source_dir=None,
+    model: Qwen3,
+    config: Qwen3Config,
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
-    dtype=ml_dtypes.bfloat16,
+    dtype: np.dtype | type | None = ml_dtypes.bfloat16,
 ) -> str:
     """Write the model as a HuggingFace ``Qwen3ForCausalLM`` directory, the inverse of ``load_from_safetensors``.
 
@@ -287,16 +260,14 @@ def export_hf_model(
 
 
 def export_hf_checkpoint(
-    ckpt_dir,
-    config,
-    out_dir,
-    hf_source_dir=None,
+    ckpt_dir: str | os.PathLike,
+    config: Qwen3Config,
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
-    dtype=ml_dtypes.bfloat16,
-) -> str:
+    dtype: np.dtype | type | None = ml_dtypes.bfloat16,
+) -> Path:
     """Write the Qwen3 in the dcp checkpoint at *ckpt_dir* as a HuggingFace directory, on the host with no device."""
-    from ttml.distributed_checkpointing import read_index
-
-    names = [key[len("model/") :] for key in read_index(str(ckpt_dir)).entries if key.startswith("model/")]
-    layout = hf_layout(config, names)
-    return str(export_hf_from_checkpoint(ckpt_dir, layout, out_dir, hf_source_dir, max_shard_size, dtype))
+    return export_hf_from_checkpoint(
+        ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
+    )
