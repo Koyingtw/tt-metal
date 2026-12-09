@@ -36,6 +36,15 @@ namespace ckl = compute_kernel_lib;
 // then read another Wt tiles of mask for the next batch
 
 #ifdef EXACT_FP32_SOFTMAX
+// Returns the number of tiles in the next block starting at `tile_idx` within `total_tiles`.
+ALWI std::uint32_t clamped_block_tiles(std::uint32_t tile_idx, std::uint32_t total_tiles, std::uint32_t max_block) {
+    const std::uint32_t remaining_tiles = total_tiles - tile_idx;
+    if (remaining_tiles < max_block) {
+        return remaining_tiles;
+    }
+    return max_block;
+}
+
 // Full-row exact IEEE-754 FP32 SFPU softmax:
 //   1. Row MAX (UnpackToDest + SFPLOADMACRO binary_max_tile + sfpu_reduce<MAX>) + pre-broadcast -max to all 32 cols.
 //   2. Fused exp(x + (-max)) using compile-time-immediate pre-broadcast add + exp_tile<false>, packing exps to
@@ -68,14 +77,15 @@ void calc_exact_fp32_softmax_row(
     if (init_formats) {
         reconfig_data_format_srca(dfb_in);
         pack_reconfig_data_format(dfb_max);
+        pack_reconfig_l1_acc(0);
         copy_init(dfb_in);
     }
     tile_regs_acquire();
     copy_tile(dfb_in, 0, 0);
     if (Wt > 1) {
         binary_max_tile_init();
-        for (std::uint32_t wt = 1; wt < Wt; ++wt) {
-            copy_tile(dfb_in, wt, 1);
+        for (std::uint32_t tile_idx = 1; tile_idx < Wt; ++tile_idx) {
+            copy_tile(dfb_in, tile_idx, 1);
             binary_max_tile(0, 1, 0);
         }
     }
@@ -99,46 +109,47 @@ void calc_exact_fp32_softmax_row(
         pack_reconfig_data_format(dfb_exps);
     }
     exp_tile_init<false>();
-    for (std::uint32_t wt = 0; wt < Wt; wt += ndst) {
-        const std::uint32_t rem = (wt + ndst > Wt) ? (Wt - wt) : ndst;
-        const std::uint32_t col_dst = rem;  // ndst <= 3 so col_dst <= 3 (< 4 FP32 DEST registers)
-        dfb_exps_obj.reserve_back(static_cast<uint16_t>(rem));
+    for (std::uint32_t tile_idx = 0; tile_idx < Wt; tile_idx += ndst) {
+        const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, Wt, ndst);
+        // ndst <= 3, so placing the pre-broadcast column tile at slot `block_tiles` fits within 4 FP32 DEST regs.
+        const std::uint32_t col_bcast_dst_idx = block_tiles;
+        dfb_exps_obj.reserve_back(static_cast<uint16_t>(block_tiles));
         tile_regs_acquire();
-        for (std::uint32_t i = 0; i < rem; ++i) {
-            copy_tile(dfb_in, wt + i, i);
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            copy_tile(dfb_in, tile_idx + tile_in_block, tile_in_block);
         }
-        copy_tile(dfb_max, 0, col_dst);
-        sfpu_add_prebcast_col_block(rem);
-        for (std::uint32_t i = 0; i < rem; ++i) {
+        copy_tile(dfb_max, 0, col_bcast_dst_idx);
+        sfpu_add_prebcast_col_block(block_tiles);
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
 #ifdef ARCH_BLACKHOLE
-            exp_tile<false, false, InputClamping::ClampToNegative, 32>(i, VectorMode::RC_custom);
+            exp_tile<false, false, InputClamping::ClampToNegative, 32>(tile_in_block, VectorMode::RC_custom);
 #else
-            exp_tile<false>(i);
+            exp_tile<false>(tile_in_block);
 #endif
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (std::uint32_t i = 0; i < rem; ++i) {
-            pack_tile(i, dfb_exps);
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            pack_tile(tile_in_block, dfb_exps);
         }
-        if (wt == 0) {
+        if (tile_idx == 0) {
             pack_tile<true>(0, dfb_recipsumexps, 0);
-            if (rem > 1) {
+            if (block_tiles > 1) {
                 pack_reconfig_l1_acc(1);
-                for (std::uint32_t i = 1; i < rem; ++i) {
-                    pack_tile<true>(i, dfb_recipsumexps, 0);
+                for (std::uint32_t tile_in_block = 1; tile_in_block < block_tiles; ++tile_in_block) {
+                    pack_tile<true>(tile_in_block, dfb_recipsumexps, 0);
                 }
                 pack_reconfig_l1_acc(0);
             }
         } else {
             pack_reconfig_l1_acc(1);
-            for (std::uint32_t i = 0; i < rem; ++i) {
-                pack_tile<true>(i, dfb_recipsumexps, 0);
+            for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                pack_tile<true>(tile_in_block, dfb_recipsumexps, 0);
             }
             pack_reconfig_l1_acc(0);
         }
         tile_regs_release();
-        dfb_exps_obj.push_back(static_cast<uint16_t>(rem));
+        dfb_exps_obj.push_back(static_cast<uint16_t>(block_tiles));
     }
     dfb_recipsumexps_obj.push_back(1);
     dfb_in_obj.pop_front(static_cast<uint16_t>(Wt));
@@ -168,23 +179,23 @@ void calc_exact_fp32_softmax_row(
     if (init_formats) {
         pack_reconfig_data_format(dfb_out0);
     }
-    for (std::uint32_t wt = 0; wt < Wt; wt += ndst) {
-        const std::uint32_t rem = (wt + ndst > Wt) ? (Wt - wt) : ndst;
-        const std::uint32_t col_dst = rem;  // ndst <= 3 so col_dst <= 3 (< 4 FP32 DEST registers)
-        dfb_out0_obj.reserve_back(static_cast<uint16_t>(rem));
+    for (std::uint32_t tile_idx = 0; tile_idx < Wt; tile_idx += ndst) {
+        const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, Wt, ndst);
+        const std::uint32_t col_bcast_dst_idx = block_tiles;
+        dfb_out0_obj.reserve_back(static_cast<uint16_t>(block_tiles));
         tile_regs_acquire();
-        for (std::uint32_t i = 0; i < rem; ++i) {
-            copy_tile(dfb_exps, wt + i, i);
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            copy_tile(dfb_exps, tile_idx + tile_in_block, tile_in_block);
         }
-        copy_tile(dfb_recipsumexps, 0, col_dst);
-        sfpu_mul_prebcast_col_block(rem);
+        copy_tile(dfb_recipsumexps, 0, col_bcast_dst_idx);
+        sfpu_mul_prebcast_col_block(block_tiles);
         tile_regs_commit();
         tile_regs_wait();
-        for (std::uint32_t i = 0; i < rem; ++i) {
-            pack_tile(i, dfb_out0);
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            pack_tile(tile_in_block, dfb_out0);
         }
         tile_regs_release();
-        dfb_out0_obj.push_back(static_cast<uint16_t>(rem));
+        dfb_out0_obj.push_back(static_cast<uint16_t>(block_tiles));
     }
     dfb_exps_obj.pop_front(static_cast<uint16_t>(Wt));
     dfb_recipsumexps_obj.pop_front(1);
@@ -497,22 +508,23 @@ void kernel_main() {
             if (Wt > 1) {
                 reconfig_data_format_srca(dfb_in0);
                 copy_init(dfb_in0);
-                for (std::uint32_t wt = 0; wt < Wt - 1; wt += ndst) {
-                    const std::uint32_t rem = (wt + ndst > Wt - 1) ? ((Wt - 1) - wt) : ndst;
-                    dfb_in0_obj.wait_front(static_cast<uint16_t>(rem));
-                    dfb_x_obj.reserve_back(static_cast<uint16_t>(rem));
+                const std::uint32_t unpadded_tiles = Wt - 1;
+                for (std::uint32_t tile_idx = 0; tile_idx < unpadded_tiles; tile_idx += ndst) {
+                    const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, unpadded_tiles, ndst);
+                    dfb_in0_obj.wait_front(static_cast<uint16_t>(block_tiles));
+                    dfb_x_obj.reserve_back(static_cast<uint16_t>(block_tiles));
                     tile_regs_acquire();
-                    for (std::uint32_t i = 0; i < rem; ++i) {
-                        copy_tile(dfb_in0, i, i);
+                    for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                        copy_tile(dfb_in0, tile_in_block, tile_in_block);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    for (std::uint32_t i = 0; i < rem; ++i) {
-                        pack_tile(i, dfb_x);
+                    for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                        pack_tile(tile_in_block, dfb_x);
                     }
                     tile_regs_release();
-                    dfb_in0_obj.pop_front(static_cast<uint16_t>(rem));
-                    dfb_x_obj.push_back(static_cast<uint16_t>(rem));
+                    dfb_in0_obj.pop_front(static_cast<uint16_t>(block_tiles));
+                    dfb_x_obj.push_back(static_cast<uint16_t>(block_tiles));
                 }
             }
 

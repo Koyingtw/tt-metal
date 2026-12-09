@@ -18,7 +18,7 @@ void kernel_main() {
     const std::uint32_t Wt = get_arg(args::Wt);
     // in0's per-row FIFO realignment pad and DRAM read burst size (host-computed to match compute/DFB layout).
     constexpr std::uint32_t in0_pad = get_arg(args::in0_pad);
-    constexpr std::uint32_t in0_read_blk = get_arg(args::in0_read_blk);
+    constexpr std::uint32_t in0_read_block_tiles = get_arg(args::in0_read_blk);
     // Uniform blocks tile every CB capacity, so a row that blk divides already ends on the base.
     const bool pad_to_fifo_base = Wt > 0 && blk > 0 && (Wt % blk) != 0;
     // fused_attn is sized in4_t = round_up(Wt, blk) but only Wt tiles are read per row/batch; same deal.
@@ -84,18 +84,21 @@ void kernel_main() {
     const std::uint32_t i_tile = 0;
     std::uint32_t curr_tile = tile_offset;
     for (std::uint32_t i = 0; i < num_blks; ++i) {
-        for (std::uint32_t j = 0; j < Wt; j += in0_read_blk) {
-            const std::uint32_t rem = (j + in0_read_blk > Wt) ? (Wt - j) : in0_read_blk;  // clamped final block
-            dfb_id_in0_obj.reserve_back(static_cast<uint16_t>(rem));
+        for (std::uint32_t j = 0; j < Wt; j += in0_read_block_tiles) {
+            std::uint32_t tiles_in_chunk = in0_read_block_tiles;
+            if (j + in0_read_block_tiles > Wt) {
+                tiles_in_chunk = Wt - j;
+            }
+            dfb_id_in0_obj.reserve_back(static_cast<uint16_t>(tiles_in_chunk));
             std::uint32_t write_offset = 0;
-            for (std::uint32_t r = 0; r < rem; ++r) {
+            for (std::uint32_t r = 0; r < tiles_in_chunk; ++r) {
                 noc.async_read(
                     src_a, dfb_id_in0_obj, src0_tile_bytes, {.page_id = curr_tile}, {.offset_bytes = write_offset});
                 curr_tile++;
                 write_offset += src0_tile_bytes;
             }
             noc.async_read_barrier();
-            dfb_id_in0_obj.push_back(static_cast<uint16_t>(rem));
+            dfb_id_in0_obj.push_back(static_cast<uint16_t>(tiles_in_chunk));
         }
         if (in0_pad > 0) {
             dfb_id_in0_obj.reserve_back(static_cast<uint16_t>(in0_pad));

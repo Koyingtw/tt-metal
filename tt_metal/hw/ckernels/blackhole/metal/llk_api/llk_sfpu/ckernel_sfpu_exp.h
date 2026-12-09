@@ -662,13 +662,15 @@ template <bool SCALE_EN, int ITERATIONS>
 inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
     // 2-vector interleaved path for even ITERATIONS (always 8 or 32 in TTNN): hides all 2-cycle
     // SFPMUL/SFPCAST/SFPMAD RAW hazards across the paired vectors, and avoids reloading LREG4..7
-    // per face. Records replay slots [0, 14) on d == 0 via load_replay_buf<Exec> so callers never depend on replay state persisting across ops.
+    // per face. Records replay slots [0, 14) on vec_pair_idx == 0 via load_replay_buf<Exec> so
+    // callers never depend on replay state persisting across ops.
     if constexpr ((ITERATIONS % 2) == 0 && !SCALE_EN) {
-        constexpr std::uint32_t PAIR_HEAD_LEN = 14;
+        constexpr std::uint32_t kPairHeadInstrCount = 14;
         static_assert(
-            PAIR_HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
+            kPairHeadInstrCount <= ckernel::math::replay_buf_offset,
+            "the head must stay inside the SFPU's replay slots");
 
-        auto emit_tail = [] {
+        auto emit_pair_tail = [] {
             // Tail for vector A (LREG0..3): store dest+0 and advance dest += 2 via ADDR_MOD_6
             TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPEXEXP_MOD1_NODEBIAS);
             TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
@@ -697,11 +699,12 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         };
 
 #pragma GCC unroll 4
-        for (int d = 0; d < ITERATIONS; d += 2) {
-            if (d == 0) {
-                load_replay_buf<Exec>(0 /*start*/, PAIR_HEAD_LEN, [] { _sfpu_exp_fp32_accurate_pair_head_<false>(0); });
+        for (int vec_pair_idx = 0; vec_pair_idx < ITERATIONS; vec_pair_idx += 2) {
+            if (vec_pair_idx == 0) {
+                load_replay_buf<Exec>(
+                    0 /*start*/, kPairHeadInstrCount, [] { _sfpu_exp_fp32_accurate_pair_head_<false>(0); });
             } else {
-                TTI_REPLAY(0, PAIR_HEAD_LEN, 0, 0);
+                TTI_REPLAY(0, kPairHeadInstrCount, 0, 0);
             }
             // Horner chain: share each coefficient in LREG2/LREG6 across both vectors (zero MAD stalls)
             _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG2, Converter::as_uint(EXP_FP32_P1)>();
@@ -732,7 +735,7 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
             TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG0, 0);
             TTI_SFPMULI(EXP_FP32_INF_FP16B, p_sfpu::LREG4, 0);
 
-            emit_tail();
+            emit_pair_tail();
         }
         return;
     }
